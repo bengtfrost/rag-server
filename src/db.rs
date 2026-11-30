@@ -125,20 +125,19 @@ impl Db {
     }
 
     pub fn delete_collection(&self, name: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM docs WHERE collection = ?", [name])?;
-        self.conn
-            .execute("DELETE FROM vectors WHERE collection = ?", [name])?;
-        self.conn
-            .execute("DELETE FROM collections WHERE name = ?", [name])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM docs WHERE collection = ?", [name])?;
+        tx.execute("DELETE FROM vectors WHERE collection = ?", [name])?;
+        tx.execute("DELETE FROM collections WHERE name = ?", [name])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn clear_collection(&self, name: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM docs WHERE collection = ?", [name])?;
-        self.conn
-            .execute("DELETE FROM vectors WHERE collection = ?", [name])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM docs WHERE collection = ?", [name])?;
+        tx.execute("DELETE FROM vectors WHERE collection = ?", [name])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -253,7 +252,7 @@ impl Db {
         delete_doc_chunks(conn, collection, parent_id)?;
 
         for (i, (text, emb)) in chunks.iter().zip(embs.iter()).enumerate() {
-            let chunk_id = format!("{parent_id}_ch{i}");
+            let chunk_id = format!("{collection}:{parent_id}_ch{i}");
             let emb_json = serde_json::to_string(emb)?;
             conn.execute(
                 "INSERT INTO docs (id, collection, text, parent_id, chunk_index) \
@@ -322,18 +321,20 @@ impl Db {
     /// is better, and `ORDER BY bm25(...)` ascending therefore puts the
     /// best match first.
     pub fn bm25_search(&self, coll: &str, query: &str, k: usize) -> Result<Vec<(String, f64)>> {
+        let safe_query = sanitise_fts_query(query);
+        if safe_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
             "SELECT id, bm25(docs_fts) as score
-             FROM docs_fts
-             WHERE docs_fts MATCH ?1 AND collection = ?2
-             ORDER BY bm25(docs_fts)
-             LIMIT ?3",
+         FROM docs_fts
+         WHERE docs_fts MATCH ?1 AND collection = ?2
+         ORDER BY bm25(docs_fts)
+         LIMIT ?3",
         )?;
-
-        let rows = stmt.query_map(params![query, coll, k as i64], |row| {
+        let rows = stmt.query_map(params![safe_query, coll, k as i64], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
-
         let mut res = Vec::new();
         for r in rows {
             res.push(r?);
@@ -440,6 +441,24 @@ fn to_similarity(scores: &[(String, f64)]) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// Sanitise user input for an FTS5 `MATCH` clause.
+///
+/// FTS5 treats `"`, `-`, `*`, `(`, `)`, `:`, `^`, and the keywords
+/// `AND`/`OR`/`NOT`/`NEAR` as operators. Passing user text straight
+/// through either changes semantics (`rust -traits` becomes
+/// `rust AND NOT traits`) or produces a syntax error (`C++`, an
+/// unbalanced quote). We quote every whitespace-delimited token as a
+/// literal phrase; FTS5 then treats each token as text, and adjacent
+/// quoted tokens behave as an implicit AND — which is what a search
+/// box should do.
+fn sanitise_fts_query(q: &str) -> String {
+    q.split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Resolve the sqlite-vec extension path.
 ///
 /// Delegates to [`crate::config::resolve_vec0_extension_path`], which
@@ -475,4 +494,34 @@ fn delete_doc_chunks(conn: &rusqlite::Connection, collection: &str, doc_id: &str
         params![collection, doc_id],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitise_fts_query;
+
+    #[test]
+    fn sanitise_quotes_each_token() {
+        assert_eq!(sanitise_fts_query("rust traits"), "\"rust\" \"traits\"");
+    }
+
+    #[test]
+    fn sanitise_treats_operators_as_literals() {
+        assert_eq!(
+            sanitise_fts_query("rust AND traits"),
+            "\"rust\" \"AND\" \"traits\""
+        );
+    }
+
+    #[test]
+    fn sanitise_escapes_embedded_quote() {
+        // Embedded `"` becomes `""` per FTS5's escape rule.
+        let out = sanitise_fts_query(r#"say "hi""#);
+        assert!(out.contains("\"\""));
+    }
+
+    #[test]
+    fn sanitise_whitespace_only_is_empty() {
+        assert_eq!(sanitise_fts_query("   "), "");
+    }
 }

@@ -1,4 +1,4 @@
-🚀 Sovereign RAG MCP Server (Rust) — v2.4.4
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.5
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -11,12 +11,14 @@ A "Native & Lean" implementation of a Retrieval-Augmented Generation (RAG) serve
 
 By bypassing the "PCIe dinosaur" and utilizing **Unified Memory Architecture (UMA)**, this server provides the lightning-fast "memory" required for autonomous agents like **Goose** and **Aider**.
 
-> **Latest release: v2.4.4 — container build fix.** **Do not pull
-> `ghcr.io/bengtfrost/rag-server:v2.4.3`** — that image was built from a
-> broken container cache and ships a dummy `fn main() {}` binary (silent
-> CLI, no output). Source builds from the `v2.4.3` tag are unaffected. See
-> [Changelog → v2.4.4](#v244-2026-11-15) and
-> [Troubleshooting → "The binary runs but does nothing"](#the-binary-runs-but-does-nothing-empty-output-exit-0).
+> **Latest release: v2.4.5 — correctness and hardening pass.** Fixes a
+> cross-collection `chunk_id` collision, sanitises FTS5 `MATCH` input,
+> makes `delete_collection`/`clear_collection` transactional, adds a
+> dedicated `RAG_EXPAND_TIMEOUT_SECS` knob, hard-fails on several
+> config-value-zero traps, and brings the JSON-RPC layer into
+> spec-compliance (`-32700`, `-32601`, notification handling). See
+> [Changelog → v2.4.5](#v245-2026-11-30). The v2.4.3 dummy-binary
+> container remains broken — use `v2.4.4` or newer.
 
 > **Binary name.** The Cargo package and binary are `rag-server-mcp` (see `Cargo.toml`). Earlier revisions of this README used `rag-server` in examples; if your Goose config or shell aliases still point at `rag-server`, either update them or add a symlink:
 >
@@ -154,16 +156,16 @@ sqlite3 ~/.config/rag-server/vectors.db \
    SELECT rowid, id, collection, text FROM docs;"
 ```
 
-### 5. Upgrade Notes (v2.4.2 → v2.4.4)
+### 5. Upgrade Notes (v2.4.2 → v2.4.5)
 
-Two releases, both behaviour-compatible with v2.4.2. Existing databases open unchanged; existing env files keep working.
+Three releases, all behaviour-compatible with v2.4.2. Existing databases open unchanged; existing env files keep working. Users upgrading from before v2.4.2 should also read [§6](#6-upgrade-notes-v23x--v241) below.
 
-- **v2.4.3 — fail-fast on missing `vec0`.** (Below.)
-- **v2.4.4 — container build fix.** The `v2.4.3` container image shipped a dummy `fn main() {}` binary (silent CLI, exit 0 with no output). If you pulled that image, delete it locally and re-pull `v2.4.4`:
+- **v2.4.5 — correctness and hardening pass.** Cross-collection `chunk_id` collision fixed, FTS5 `MATCH` input sanitised, `delete_collection` / `clear_collection` made transactional, `RAG_EXPAND_TIMEOUT_SECS` added, several config-zero traps hard-failed, and JSON-RPC 2.0 compliance tightened (`-32700`, `-32601`, notifications). See [Changelog → v2.4.5](#v245-2026-11-30). **No env file changes required** — all defaults match previous behaviour.
+- **v2.4.4 — container build fix.** The `v2.4.3` container image shipped a dummy `fn main() {}` binary (silent CLI, exit 0 with no output). If you pulled that image, delete it locally and re-pull `v2.4.4` or newer:
 
   ```bash
   docker rmi ghcr.io/bengtfrost/rag-server:v2.4.3 ghcr.io/bengtfrost/rag-server:latest 2>/dev/null
-  docker pull ghcr.io/bengtfrost/rag-server:v2.4.4
+  docker pull ghcr.io/bengtfrost/rag-server:v2.4.5
   ```
 
   Source builds from the `v2.4.3` tag are unaffected — the Rust crate itself compiles normally. The bug was in the Docker build path only (Containerfile cache-trick + mtime interaction).
@@ -223,6 +225,10 @@ export RAG_MAX_CONCURRENT_REQUESTS=4
 # export RAG_RESOURCES_DIR="$HOME/.config/rag-server/resources"
 # export RAG_TOKENIZER_PATH="$RAG_RESOURCES_DIR/tokenizer.json"
 # export RAG_VEC0_EXTENSION_PATH="$RAG_RESOURCES_DIR/extensions/vec0.so"
+
+# Expander timeout (v2.4.5+). Separate from RAG_TIMEOUT_SECS so a stalled
+# LLM can't block the pipeline.
+# export RAG_EXPAND_TIMEOUT_SECS=3
 ```
 
 Source it in your shell profile or in the Goose launch wrapper (`_goose_session`). See the **Goose** section below.
@@ -243,29 +249,30 @@ The repo's `env.example` is deliberately not pre-populated with any local paths 
 
 ### Environment Variables Reference
 
-| Variable                      | Default Value                                                                                           | Description                                                                                                                 |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `RAG_RESOURCES_DIR`           | `$RAG_RESOURCES_DIR` → `<exe_dir>/resources` → `<crate_root>/resources`                                 | Root of the bundled resources (`tokenizer.json`, `extensions/`). **New in v2.4.2.**                                         |
-| `RAG_VEC0_EXTENSION_PATH`     | `$RAG_RESOURCES_DIR/extensions/vec0.{so,dylib,dll}` → `./extensions/vec0.*` → `vec0` (system loader)    | Path to the `sqlite-vec` extension. **New in v2.4.2** — canonical name; platform-aware suffix.                              |
-| `SQLITE_VEC_PATH`             | _(legacy alias for `RAG_VEC0_EXTENSION_PATH`)_                                                          | Still honoured, checked second after `RAG_VEC0_EXTENSION_PATH`. Kept for backward compatibility.                            |
-| `RAG_TOKENIZER_PATH`          | `$RAG_RESOURCES_DIR/tokenizer.json` → `./tokenizer.json` → `$XDG_CONFIG_HOME/rag-server/tokenizer.json` | Path to the BGE-M3 `tokenizer.json`. Since v2.4.2 the `resources/` copy is tracked in git, so a fresh clone needs no setup. |
-| `RAG_DB_PATH`                 | `$XDG_CONFIG_HOME/rag-server/vectors.db`                                                                | Path to the SQLite database (overridable since v2.4.0).                                                                     |
-| `RAG_EMBED_URL`               | `http://localhost:11435/v1/embeddings`                                                                  | HTTP endpoint for embedding server.                                                                                         |
-| `RAG_EMBED_MODEL`             | `bge-m3`                                                                                                | Model name sent to the embedder.                                                                                            |
-| `RAG_RERANK_URL`              | `http://localhost:11436/rerank`                                                                         | HTTP endpoint for reranker server.                                                                                          |
-| `RAG_RERANK_MODEL`            | `bge-reranker-v2-m3`                                                                                    | Model name sent to the reranker.                                                                                            |
-| `RAG_EXPAND_URL`              | `http://localhost:4000/v1/chat/completions`                                                             | OpenAI-compatible endpoint for query expansion (Agentgateway by default). **New in v2.4.1.**                                |
-| `RAG_EXPAND_AUTH_TOKEN`       | _(unset → no `Authorization` header)_                                                                   | Bearer token for the expander endpoint. If unset, no auth header is sent. **New in v2.4.1.**                                |
-| `RAG_TIMEOUT_SECS`            | `14400`                                                                                                 | HTTP request timeout for embed / rerank / expand calls. **New in v2.4.1** (was hardcoded).                                  |
-| `RAG_CHUNK_SIZE`              | `1024`                                                                                                  | Max tokens per segment. Must be > 0.                                                                                        |
-| `RAG_CHUNK_OVERLAP`           | `150`                                                                                                   | Token overlap for context. Warned if >= `RAG_CHUNK_SIZE`.                                                                   |
-| `RAG_BATCH_SIZE`              | `8`                                                                                                     | Embedding batch size for API requests. Must be > 0.                                                                         |
-| `RAG_RERANK_K`                | `15`                                                                                                    | Number of ANN candidates retrieved before reranking.                                                                        |
-| `RAG_RERANK_MIN_SCORE`        | `0.3`                                                                                                   | Minimum relevance score to keep.                                                                                            |
-| `RAG_MAX_CONCURRENT_FILES`    | `4`                                                                                                     | Parallelism when ingesting directories.                                                                                     |
-| `RAG_MAX_CONCURRENT_REQUESTS` | _(unset → sequential)_                                                                                  | Max parallel HTTP requests for embeddings. Order is preserved under concurrency since v2.4.0.                               |
-| `RAG_RERANK_MIN_CANDIDATES`   | _(unset → always rerank)_                                                                               | Skip reranking if fewer candidates (adaptive).                                                                              |
-| `RUST_LOG`                    | `rag_server_mcp=debug,info`                                                                             | `tracing` filter. Set to `info`, `debug`, `trace`, or a per-target filter. **New in v2.4.1.**                               |
+| Variable                      | Default Value                                                                                           | Description                                                                                                                                                             |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RAG_RESOURCES_DIR`           | `$RAG_RESOURCES_DIR` → `<exe_dir>/resources` → `<crate_root>/resources`                                 | Root of the bundled resources (`tokenizer.json`, `extensions/`). **New in v2.4.2.**                                                                                     |
+| `RAG_VEC0_EXTENSION_PATH`     | `$RAG_RESOURCES_DIR/extensions/vec0.{so,dylib,dll}` → `./extensions/vec0.*` → `vec0` (system loader)    | Path to the `sqlite-vec` extension. **New in v2.4.2** — canonical name; platform-aware suffix.                                                                          |
+| `SQLITE_VEC_PATH`             | _(legacy alias for `RAG_VEC0_EXTENSION_PATH`)_                                                          | Still honoured, checked second after `RAG_VEC0_EXTENSION_PATH`. Kept for backward compatibility.                                                                        |
+| `RAG_TOKENIZER_PATH`          | `$RAG_RESOURCES_DIR/tokenizer.json` → `./tokenizer.json` → `$XDG_CONFIG_HOME/rag-server/tokenizer.json` | Path to the BGE-M3 `tokenizer.json`. Since v2.4.2 the `resources/` copy is tracked in git, so a fresh clone needs no setup.                                             |
+| `RAG_DB_PATH`                 | `$XDG_CONFIG_HOME/rag-server/vectors.db`                                                                | Path to the SQLite database (overridable since v2.4.0).                                                                                                                 |
+| `RAG_EMBED_URL`               | `http://localhost:11435/v1/embeddings`                                                                  | HTTP endpoint for embedding server.                                                                                                                                     |
+| `RAG_EMBED_MODEL`             | `bge-m3`                                                                                                | Model name sent to the embedder.                                                                                                                                        |
+| `RAG_RERANK_URL`              | `http://localhost:11436/rerank`                                                                         | HTTP endpoint for reranker server.                                                                                                                                      |
+| `RAG_RERANK_MODEL`            | `bge-reranker-v2-m3`                                                                                    | Model name sent to the reranker.                                                                                                                                        |
+| `RAG_EXPAND_URL`              | `http://localhost:4000/v1/chat/completions`                                                             | OpenAI-compatible endpoint for query expansion (Agentgateway by default). **New in v2.4.1.**                                                                            |
+| `RAG_EXPAND_AUTH_TOKEN`       | _(unset → no `Authorization` header)_                                                                   | Bearer token for the expander endpoint. If unset, no auth header is sent. **New in v2.4.1.**                                                                            |
+| `RAG_TIMEOUT_SECS`            | `14400`                                                                                                 | HTTP request timeout for embed / rerank calls. **New in v2.4.1** (was hardcoded).                                                                                       |
+| `RAG_EXPAND_TIMEOUT_SECS`     | `3`                                                                                                     | Per-request timeout for the query-expander endpoint. Kept separate from `RAG_TIMEOUT_SECS` (4 h) so a stalled LLM cannot block queries. Must be > 0. **New in v2.4.5.** |
+| `RAG_CHUNK_SIZE`              | `1024`                                                                                                  | Max tokens per segment. Must be > 0.                                                                                                                                    |
+| `RAG_CHUNK_OVERLAP`           | `150`                                                                                                   | Token overlap for context. Warned if >= `RAG_CHUNK_SIZE`.                                                                                                               |
+| `RAG_BATCH_SIZE`              | `8`                                                                                                     | Embedding batch size for API requests. Must be > 0.                                                                                                                     |
+| `RAG_RERANK_K`                | `15`                                                                                                    | Number of ANN candidates retrieved before reranking.                                                                                                                    |
+| `RAG_RERANK_MIN_SCORE`        | `0.3`                                                                                                   | Minimum relevance score to keep.                                                                                                                                        |
+| `RAG_MAX_CONCURRENT_FILES`    | `4`                                                                                                     | Parallelism when ingesting directories.                                                                                                                                 |
+| `RAG_MAX_CONCURRENT_REQUESTS` | `4`                                                                                                     | Max parallel HTTP requests for embeddings. Order is preserved under concurrency since v2.4.0. Must be > 0 if set.                                                       |
+| `RAG_RERANK_MIN_CANDIDATES`   | `3`                                                                                                     | Skip reranking if fewer candidates (adaptive). Must be > 0 if set.                                                                                                      |
+| `RUST_LOG`                    | `rag_server_mcp=debug,info`                                                                             | `tracing` filter. Set to `info`, `debug`, `trace`, or a per-target filter. **New in v2.4.1.**                                                                           |
 
 > **Note:** `RAG_MAX_CONCURRENT_REQUESTS > 1` was unsafe before v2.4.0 (used `buffer_unordered`, embeddings could attach to the wrong chunks). Fixed with `buffered` — safe to raise to `4` or higher for faster ingestion.
 
@@ -301,6 +308,8 @@ The full priority order is documented below for custom-layout cases (containers,
 The resolved paths are logged at startup under `RUST_LOG=info` (`resolved resource paths: tokenizer_path=… vec0_extension_path=…`) so you can confirm exactly which file was loaded.
 
 Since v2.4.3 the server **refuses to start** if `vec0` can't be found, with a message naming the path it settled on. That's a deliberate change from the previous `WARN` + late failure inside `Db::new()`.
+
+Since v2.4.5 the server **warns** (does not fail) at startup if the tokenizer is missing, since `list-collections`, `delete-*`, and `query` don't need it. Ingest commands fail with an actionable error at the point of use.
 
 The `Containerfile` wires this together by placing both assets at `/usr/local/share/rag-server/resources/` and setting `RAG_RESOURCES_DIR` to that directory — same code path as an installed binary, so no special casing.
 
@@ -507,9 +516,16 @@ The same binary acts as a full-featured command-line tool. Run without arguments
 
 ### Cache management
 
+The query cache lives inside the MCP server process. From a fresh CLI invocation there is no cache to clear — the subcommand exists for backwards compatibility but only prints an explanatory note:
+
 ```bash
 ./target/release/rag-server-mcp clear-cache
+# → Note: 'clear-cache' has no effect from the CLI — the query cache is
+#    per-process in-memory state, not on-disk. Use the 'clear_cache' MCP
+#    tool against a running server to clear its cache.
 ```
+
+To actually clear a running server's cache, call the `clear_cache` tool from Goose (or any MCP client).
 
 ### MCP tool schema (for Goose)
 
@@ -631,14 +647,14 @@ Almost certainly the v2.4.3 dummy-binary bug. Check:
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --version
 ```
 
-If that produces **no output and exits 0** (rather than `rag-server 2.4.4`), your local Docker cache is serving the broken v2.4.3 image. Fix:
+If that produces **no output and exits 0** (rather than `rag-server 2.4.5`), your local Docker cache is serving the broken v2.4.3 image. Fix:
 
 ```bash
-docker pull ghcr.io/bengtfrost/rag-server:v2.4.4
+docker pull ghcr.io/bengtfrost/rag-server:v2.4.5
 docker rmi ghcr.io/bengtfrost/rag-server:v2.4.3 ghcr.io/bengtfrost/rag-server:latest 2>/dev/null
 ```
 
-Then use `:v2.4.4` (or re-pull `:latest`, which now points at the working image). Source builds are unaffected — `cargo build --release && ./target/release/rag-server-mcp --version` always worked.
+Then use `:v2.4.5` (or re-pull `:latest`, which now points at the working image). Source builds are unaffected — `cargo build --release && ./target/release/rag-server-mcp --version` always worked.
 
 The root cause: the v2.4.3 Containerfile used the standard dependency-cache trick (`COPY Cargo.toml Cargo.lock` → build dummy `fn main() {}` → `COPY . .` → `cargo build`), and the `COPY . .` preserved source mtimes as _older_ than the dummy binary. Cargo's freshness check skipped the rebuild, and the dummy was `cp`'d to `/usr/local/bin/rag-server-mcp`. Fixed in v2.4.4 by `cargo clean --release -p` + `touch` before the second `cargo build`.
 
@@ -657,17 +673,49 @@ The tokenizer wasn't found. Since v2.4.2 the resolution order is:
 
 The tokenizer ships tracked in `resources/tokenizer.json` — a fresh `git clone` should not need step 4. If the error persists, check `RUST_LOG=info` startup output to see which path was resolved, then either populate it or set `RAG_TOKENIZER_PATH` explicitly.
 
+Since v2.4.5 the server also **warns** at startup if the tokenizer is missing, so you see the problem before the first ingest attempt. Ingest commands (`ingest_file`, `ingest_directory`, `add_documents`) fail with a re-download recipe at the point of use.
+
 ### `chunk_overlap >= chunk_size` warning
 
 You set `RAG_CHUNK_OVERLAP` >= `RAG_CHUNK_SIZE`. The chunker still runs but overlap can't fit, so chunks will be duplicated or degenerate. Lower `RAG_CHUNK_OVERLAP`.
 
-### `RAG_CHUNK_SIZE must be > 0`
+### `<VAR> must be > 0`
 
-Hard fail by design — a 0 chunk size panics the chunker. Same for `RAG_BATCH_SIZE` and `RAG_TIMEOUT_SECS`.
+Hard fail by design. As of v2.4.5 the following all bail at startup with a clear message if set to 0:
+
+- `RAG_CHUNK_SIZE` (would panic the chunker)
+- `RAG_BATCH_SIZE` (would panic the batcher)
+- `RAG_TIMEOUT_SECS` (would hang the pipeline)
+- `RAG_EXPAND_TIMEOUT_SECS` (would hang the expander)
+- `RAG_MAX_CONCURRENT_REQUESTS` (silently produces zero embeddings — `buffered(0)` yields an empty stream)
+- `RAG_RERANK_MIN_CANDIDATES` (would skip all reranking unexpectedly)
+
+### `UNIQUE constraint failed: docs.id` on second ingest
+
+Fixed in v2.4.5. Before that, `insert_chunks_inner` built chunk IDs from `parent_id` alone, so ingesting a doc with the same `doc_id` into two collections collided. Chunk IDs are now namespaced as `"{collection}:{parent_id}_ch{i}"`. If you hit this on an older build and lost chunks for one of the collections, re-ingest that collection once to repopulate.
+
+### FTS5 `MATCH` errors on special characters
+
+Fixed in v2.4.5. Before that, user text was passed straight into `WHERE docs_fts MATCH ?1`, so queries like `C++`, `rust -traits`, or an unbalanced quote either errored with an opaque syntax failure or silently changed the query meaning. Now each whitespace-delimited token is quoted as a literal FTS5 phrase (embedded `"` escaped as `""`), and adjacent tokens behave as an implicit AND.
 
 ---
 
 ## 📝 Change Log
+
+### v2.4.5 (2026-11-30)
+
+**Correctness and hardening pass.**
+
+- **`chunk_id` namespaced by collection.** `insert_chunks_inner` previously built chunk IDs from `parent_id` alone (`"{parent_id}_ch{i}"`), which collided across collections when the same `doc_id` existed in two of them — the second ingest failed with `UNIQUE constraint failed: docs.id`. Now `"{collection}:{parent_id}_ch{i}"`. Existing DBs keep working (`delete_doc_chunks` scopes by `(collection, parent_id)`, and all read paths take IDs back verbatim); a re-ingest of any collection that previously hit the collision repopulates the missing chunks.
+- **FTS5 `MATCH` input sanitised.** `bm25_search` passed user text straight into `MATCH ?1`, so `C++`, unbalanced quotes, or `rust -traits` either errored with an opaque FTS5 syntax failure or silently inverted the query meaning. Every whitespace-delimited token is now quoted as a literal phrase (embedded `"` escaped as `""`), so adjacent quoted tokens behave as an implicit AND — the expected behaviour for a search box.
+- **`delete_collection` / `clear_collection` transactional.** Both issued multiple `DELETE`s without a transaction; a mid-sequence failure (vec0 hiccup, disk full) left an orphaned half-deleted collection. Wrapped in `unchecked_transaction`, consistent with `insert_chunks`.
+- **`RAG_EXPAND_TIMEOUT_SECS` added** (default 3 s). `expander.rs` previously hardcoded 3 s and ignored `RAG_TIMEOUT_SECS` (which would have been catastrophic for a query-expansion call). Now configurable; default matches previous behaviour. Must be > 0.
+- **Hard-fail on config-value zeros.** `RAG_MAX_CONCURRENT_REQUESTS=0` silently produced empty embeddings (`buffered(0)` yields an empty stream), then failed far away with a chunks/embeddings mismatch. Same for `RAG_RERANK_MIN_CANDIDATES=0`. Both now `bail!` in `Config::validate`, alongside a new zero-check for `RAG_EXPAND_TIMEOUT_SECS`.
+- **JSON-RPC 2.0 compliance.** Three spec deviations fixed: malformed JSON now returns `-32700` with `"id": null` instead of a silent `continue`; unknown methods with an `id` return `-32601 Method not found` instead of being ignored; notifications (requests without an `id`) never receive a response. Goose behaviour unchanged; pickier MCP clients are now happy.
+- **`clear-cache` CLI made honest.** The subcommand cleared a fresh, empty in-process cache and printed `✓ Cache cleared.` — misleading, since it ran in a separate process from any live MCP server. Now prints an explanatory note. Exit code unchanged (0). The `clear_cache` MCP tool continues to clear a running server's cache and is the intended path.
+- **`expander.rs` keyword list hoisted** from a per-call `vec![]` to a module-level `const BROAD_KEYWORDS: &[&str]`. Zero allocation per query.
+- **Tokenizer errors improved.** `chunker::load_tokenizer` now embeds the resolved path, the standard `resources/tokenizer.json` location, and the one-line `curl` re-download recipe in the failure message. `Config::validate` adds a `warn!` at startup if the tokenizer is missing, so a misconfiguration surfaces before the first ingest — deliberately a warning, not a hard-fail: `list-collections`, `delete-*`, and `query` don't need the tokenizer.
+- **`Cargo.toml` / `Cargo.lock`** bumped to `2.4.5`. No dependency changes.
 
 ### v2.4.4 (2026-11-15)
 
@@ -684,7 +732,7 @@ The v2.4.3 tag on GHCR was silently overwritten multiple times during the fix; v
 
 ### v2.4.3 (2026-11-16)
 
-> ⚠️ **Container image warning.** The `ghcr.io/bengtfrost/rag-server:v2.4.3` image was built from a broken container cache and ships a dummy `fn main() {}` binary — `--help` and `--version` exit 0 with no output, all CLI invocations silently do nothing. Use **v2.4.4** instead. Source builds from this tag (`cargo build --release`) are unaffected — the bug was in the container build path only.
+> ⚠️ **Container image warning.** The `ghcr.io/bengtfrost/rag-server:v2.4.3` image was built from a broken container cache and ships a dummy `fn main() {}` binary — `--help` and `--version` exit 0 with no output, all CLI invocations silently do nothing. Use **v2.4.4** or newer. Source builds from this tag (`cargo build --release`) are unaffected — the bug was in the container build path only.
 
 **Fail-fast startup, and the v2.4.2 release notes finally land.**
 
@@ -723,7 +771,7 @@ The v2.4.3 tag on GHCR was silently overwritten multiple times during the fix; v
 - **Dependency cleanup.** Removed `lazy_static` and `once_cell`. All usages migrated to `std::sync::{LazyLock, OnceLock}` (stable since Rust 1.80). Three fewer crates in the graph; no behaviour change.
 - **`[profile.release]`** added: lto = "thin", codegen-units = 1, strip = "symbols". Longer first builds; smaller and faster binary. (panic = "abort" was tried and rejected — see below.) Tool-call panics are isolated to the failing request; the server keeps serving.
 
-Panic strategy: panic is unwind in release builds so a tool that panics returns -32603 over JSON-RPC instead of killing the process. A std::panic::set_hook in main.rs logs the panic's file:line:col and payload to stderr before the task unwind is caught — JoinError's default Display shows the payload but not the source location.
+Panic strategy: panic is unwind in release builds so a tool that panics returns -32603 over JSON-RPC instead of killing the process. A `std::panic::set_hook` in `main.rs` logs the panic's file:line:col and payload to stderr before the task unwind is caught — JoinError's default Display shows the payload but not the source location.
 
 - **`Cargo.toml`** `rust-version` → `1.100`. `src/main.rs` `serverInfo.version` → `2.4.1`.
 
@@ -810,7 +858,7 @@ Docker automatically selects the correct architecture when you pull the image.
 | -------------- | ------------------------------------------------------------- |
 | `latest`       | Most recent build from the `master` branch.                   |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks. Deterministic.      |
-| `vX.Y.Z`       | Semantic version extracted from `Cargo.toml` (e.g. `v2.4.4`). |
+| `vX.Y.Z`       | Semantic version extracted from `Cargo.toml` (e.g. `v2.4.5`). |
 
 ### Container registry
 
@@ -824,8 +872,9 @@ Docker automatically selects the correct architecture when you pull the image.
 # Pull the latest image (auto-selects your architecture)
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
-# Pull a specific version — v2.4.4 is the first fully working image
-docker pull ghcr.io/bengtfrost/rag-server:v2.4.4
+# Pull a specific version — v2.4.4 is the first fully working image;
+# v2.4.5 is the current release
+docker pull ghcr.io/bengtfrost/rag-server:v2.4.5
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -834,7 +883,7 @@ docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
 docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ```
 
-> **Do not pull `v2.4.3`.** That tag's image was built from a broken cache and ships a dummy binary — `--help`/`--version` produce no output. Use `v2.4.4` or `latest`. See [Troubleshooting → "The binary runs but does nothing"](#the-binary-runs-but-does-nothing-empty-output-exit-0) if you already pulled it.
+> **Do not pull `v2.4.3`.** That tag's image was built from a broken cache and ships a dummy binary — `--help`/`--version` produce no output. Use `v2.4.4` or newer. See [Troubleshooting → "The binary runs but does nothing"](#the-binary-runs-but-does-nothing-empty-output-exit-0) if you already pulled it.
 
 > **Container entrypoint.** The image tag is `rag-server` for convenience, but the binary inside is `rag-server-mcp` (matching `Cargo.toml`). The `Containerfile` handles this; if you've customised it, confirm the entrypoint still points at `rag-server-mcp`.
 

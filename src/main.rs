@@ -146,13 +146,26 @@ async fn run_server() -> anyhow::Result<()> {
         let req: Value = match serde_json::from_str(&req_text) {
             Ok(v) => v,
             Err(e) => {
-                warn!(error = %e, "Dropping malformed JSON-RPC line");
+                // JSON-RPC 2.0 §5.1: parse errors return -32700 with id=null.
+                warn!(error = %e, "Malformed JSON-RPC line — returning parse error");
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {
+                        "code": -32700,
+                        "message": format!("Parse error: {e}")
+                    }
+                });
+                println!("{resp}");
                 continue;
             }
         };
 
         let method = req["method"].as_str().unwrap_or("");
-        debug!(method, "Received JSON-RPC request");
+        // JSON-RPC 2.0 §4.1: notifications are requests without an `id`
+        // member. They never receive a response.
+        let is_notification = req.get("id").is_none();
+        debug!(method, is_notification, "Received JSON-RPC request");
 
         match method {
             "initialize" => {
@@ -164,13 +177,13 @@ async fn run_server() -> anyhow::Result<()> {
                         "capabilities": { "tools": {} },
                         "serverInfo": {
                             "name": "sovereign-rag-rust",
-                            // Was hardcoded "2.4.1" and had drifted from
-                            // Cargo.toml. Track the package version.
                             "version": env!("CARGO_PKG_VERSION")
                         }
                     }
                 });
-                println!("{resp}");
+                if !is_notification {
+                    println!("{resp}");
+                }
             }
             "notifications/initialized" => {
                 info!("Client completed MCP initialization handshake");
@@ -181,7 +194,9 @@ async fn run_server() -> anyhow::Result<()> {
                     "id": &req["id"],
                     "result": { "tools": list_tools() }
                 });
-                println!("{resp}");
+                if !is_notification {
+                    println!("{resp}");
+                }
             }
             "tools/call" => {
                 let tool_name = req["params"]["name"].as_str().unwrap_or("").to_string();
@@ -194,11 +209,6 @@ async fn run_server() -> anyhow::Result<()> {
 
                 info!(tool = %tool_name, "Executing tool call");
 
-                // Isolate tool execution in a spawned task so a panic
-                // becomes a JSON-RPC error for this one request instead of
-                // terminating the server. Requires `panic = "unwind"` in
-                // the active profile (the default), which [profile.release]
-                // in Cargo.toml leaves untouched.
                 let handle =
                     tokio::spawn(
                         async move { call_tool(&tool_name, args, &cfg, &db, &client).await },
@@ -235,10 +245,25 @@ async fn run_server() -> anyhow::Result<()> {
                         })
                     }
                 };
-                println!("{resp}");
+                if !is_notification {
+                    println!("{resp}");
+                }
             }
             other => {
-                debug!(method = other, "Ignoring unhandled method");
+                debug!(method = other, "Unknown method");
+                // JSON-RPC 2.0 §5.1: unknown method with an id → -32601.
+                // Notifications get no response.
+                if !is_notification {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": &req["id"],
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method not found: {other}")
+                        }
+                    });
+                    println!("{resp}");
+                }
             }
         }
     }
@@ -301,8 +326,12 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
             println!("{result}");
         }
         Commands::ClearCache => {
-            cache::QUERY_CACHE.clear();
-            println!("✓ Cache cleared.");
+            println!(
+                "Note: 'clear-cache' has no effect from the CLI — the query \
+                 cache is per-process in-memory state, not on-disk. Use the \
+                 'clear_cache' MCP tool against a running server to clear its \
+                 cache."
+            );
         }
     }
     Ok(())

@@ -10,7 +10,9 @@ use crate::config::Config;
 static QUOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["']"#).unwrap());
 
 pub async fn expand_query(client: &Client, cfg: &Config, query: &str) -> String {
-    let broad_keywords = vec![
+    /// Broad-query keywords that trigger LLM expansion. Static so the list
+    /// lives in `.rodata` and isn't rebuilt per call.
+    const BROAD_KEYWORDS: &[&str] = &[
         "berätta om",
         "vad är",
         "förklara",
@@ -22,7 +24,7 @@ pub async fn expand_query(client: &Client, cfg: &Config, query: &str) -> String 
         "vad gör",
     ];
     let query_lower = query.to_lowercase();
-    let needs_expansion = broad_keywords.iter().any(|kw| query_lower.contains(kw));
+    let needs_expansion = BROAD_KEYWORDS.iter().any(|kw| query_lower.contains(kw));
     if !needs_expansion {
         return query.to_string();
     }
@@ -44,7 +46,7 @@ pub async fn expand_query(client: &Client, cfg: &Config, query: &str) -> String 
     let mut req = client
         .post(&cfg.expand_url)
         .json(&payload)
-        .timeout(Duration::from_secs(3));
+        .timeout(Duration::from_secs(cfg.expand_timeout_secs));
 
     // Only send an Authorization header when a token is configured. The old
     // hardcoded "Bearer sk-unused" forced every backend to see a bogus token.

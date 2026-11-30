@@ -11,7 +11,16 @@ static TOKENIZER: OnceLock<Result<Tokenizer, String>> = OnceLock::new();
 fn load_tokenizer(path: &str) -> anyhow::Result<&'static Tokenizer> {
     TOKENIZER
         .get_or_init(|| {
-            Tokenizer::from_file(path).map_err(|e| format!("Tokenizer error at {path}: {e}"))
+            Tokenizer::from_file(path).map_err(|e| {
+                format!(
+                    "Failed to load tokenizer from '{path}': {e}\n\
+                     The BGE-M3 tokenizer ships tracked at resources/tokenizer.json \
+                     (since v2.4.2). If it's missing, re-download with:\n  \
+                     curl -L https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json \\\n       \
+                     -o resources/tokenizer.json\n\
+                     Or set RAG_TOKENIZER_PATH to point elsewhere."
+                )
+            })
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))

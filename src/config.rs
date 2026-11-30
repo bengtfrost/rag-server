@@ -10,6 +10,12 @@ use tracing::{info, warn};
 // request timeout, so a runaway HTTP call is bounded by this.
 const DEFAULT_TIMEOUT_SECS: u64 = 14_400;
 
+// 3 seconds is deliberate: query expansion is a best-effort hint, not a
+// critical path. Reusing RAG_TIMEOUT_SECS (4 h) here would let a stalled
+// expander endpoint block every query. Override with
+// RAG_EXPAND_TIMEOUT_SECS if your expander is slower.
+const DEFAULT_EXPAND_TIMEOUT_SECS: u64 = 3;
+
 const DEFAULT_DB_FILENAME: &str = "vectors.db";
 const DEFAULT_TOKENIZER_FILENAME: &str = "tokenizer.json";
 /// Subdirectory of the resources dir holding `vec0.{so,dylib,dll}`.
@@ -47,6 +53,7 @@ pub struct Config {
     pub rerank_candidates: usize,
 
     pub timeout_secs: u64,
+    pub expand_timeout_secs: u64,
     pub rerank_min_score: f64,
     pub max_concurrent_files: usize,
 
@@ -89,6 +96,7 @@ impl Config {
             rerank_candidates: env_parse("RAG_RERANK_K", 15),
 
             timeout_secs: env_parse("RAG_TIMEOUT_SECS", DEFAULT_TIMEOUT_SECS),
+            expand_timeout_secs: env_parse("RAG_EXPAND_TIMEOUT_SECS", DEFAULT_EXPAND_TIMEOUT_SECS),
             rerank_min_score: env_parse("RAG_RERANK_MIN_SCORE", 0.3),
             max_concurrent_files: env_parse("RAG_MAX_CONCURRENT_FILES", 4),
 
@@ -118,7 +126,8 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        // These two panic at runtime if left at 0, so hard-fail early.
+        // Hard-fail at 0: each of these panics at runtime, produces silent
+        // empty results, or hangs the pipeline when left at its zero value.
         if self.chunk_size == 0 {
             bail!("RAG_CHUNK_SIZE must be > 0 (got 0)");
         }
@@ -127,6 +136,18 @@ impl Config {
         }
         if self.timeout_secs == 0 {
             bail!("RAG_TIMEOUT_SECS must be > 0 (got 0)");
+        }
+        if self.expand_timeout_secs == 0 {
+            bail!("RAG_EXPAND_TIMEOUT_SECS must be > 0 (got 0)");
+        }
+        // `buffered(0)` yields an empty stream in futures, so a zero here
+        // silently produces zero embeddings and then fails much later with
+        // a chunks/embeddings length-mismatch error. Catch it at startup.
+        if matches!(self.max_concurrent_requests, Some(0)) {
+            bail!("RAG_MAX_CONCURRENT_REQUESTS must be > 0 when set (got 0)");
+        }
+        if matches!(self.rerank_min_candidates, Some(0)) {
+            bail!("RAG_RERANK_MIN_CANDIDATES must be > 0 when set (got 0)");
         }
 
         // Valid but usually a mistake; the chunker still works, it just
@@ -137,6 +158,23 @@ impl Config {
                 chunk_overlap = self.chunk_overlap,
                 "chunk_overlap >= chunk_size — overlap will not fit in a chunk; \
                  expect repeated/empty chunks. Lower RAG_CHUNK_OVERLAP."
+            );
+        }
+
+        // Not a hard-fail: `list-collections`, `delete-collection`,
+        // `delete-documents`, and `query` don't need the tokenizer — only
+        // ingest operations do. Those fail with a clear message at the
+        // point of use (see `chunker::load_tokenizer`). We warn here so
+        // the startup log reveals the misconfiguration before the first
+        // ingest attempt.
+        if !Path::new(&self.tokenizer_path).is_file() {
+            warn!(
+                tokenizer_path = %self.tokenizer_path,
+                "tokenizer.json not found — ingest will fail. Since v2.4.2 it \
+                 ships tracked at resources/tokenizer.json; a fresh clone \
+                 should not hit this. Re-download with: curl -L \
+                 https://huggingface.co/BAAI/bge-m3/resolve/main/tokenizer.json \
+                 -o resources/tokenizer.json"
             );
         }
 
