@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.5
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.6
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -11,14 +11,15 @@ A "Native & Lean" implementation of a Retrieval-Augmented Generation (RAG) serve
 
 By bypassing the "PCIe dinosaur" and utilizing **Unified Memory Architecture (UMA)**, this server provides the lightning-fast "memory" required for autonomous agents like **Goose** and **Aider**.
 
-> **Latest release: v2.4.5 — correctness and hardening pass.** Fixes a
-> cross-collection `chunk_id` collision, sanitises FTS5 `MATCH` input,
-> makes `delete_collection`/`clear_collection` transactional, adds a
-> dedicated `RAG_EXPAND_TIMEOUT_SECS` knob, hard-fails on several
-> config-value-zero traps, and brings the JSON-RPC layer into
-> spec-compliance (`-32700`, `-32601`, notification handling). See
-> [Changelog → v2.4.5](#v245-2026-11-30). The v2.4.3 dummy-binary
-> container remains broken — use `v2.4.4` or newer.
+> **Latest release: v2.4.6 — SQLite 3.54.1.** A pure dependency bump:
+> `rusqlite` 0.40 → 0.43 brings bundled SQLite **3.53.2 → 3.54.1** (three
+> use-after-free fixes in the C API binding, memory leak on invalid
+> collation registration, empty-SQL rejection). No schema changes, no
+> migration, source-compatible with v2.4.5. Also includes a **reranker
+> log fix** — v2.4.5's log said "via Agentgateway" but the reranker has
+> never gone through the proxy; it talks directly to llama-server on
+> `:11436`/`:11437`. See [Changelog → v2.4.6](#v246-2026-12-02). The
+> v2.4.3 dummy-binary container remains broken — use `v2.4.4` or newer.
 
 > **Binary name.** The Cargo package and binary are `rag-server-mcp` (see `Cargo.toml`). Earlier revisions of this README used `rag-server` in examples; if your Goose config or shell aliases still point at `rag-server`, either update them or add a symlink:
 >
@@ -156,16 +157,17 @@ sqlite3 ~/.config/rag-server/vectors.db \
    SELECT rowid, id, collection, text FROM docs;"
 ```
 
-### 5. Upgrade Notes (v2.4.2 → v2.4.5)
+### 5. Upgrade Notes (v2.4.2 → v2.4.6)
 
-Three releases, all behaviour-compatible with v2.4.2. Existing databases open unchanged; existing env files keep working. Users upgrading from before v2.4.2 should also read [§6](#6-upgrade-notes-v23x--v241) below.
+Four releases, all behaviour-compatible with v2.4.2. Existing databases open unchanged; existing env files keep working. Users upgrading from before v2.4.2 should also read [§6](#6-upgrade-notes-v23x--v241) below.
 
+- **v2.4.6 — SQLite 3.54.1.** `rusqlite` 0.40 → 0.43 brings bundled SQLite 3.53.2 → 3.54.1. Three use-after-free fixes in the C API binding, memory leak fix on invalid collation/function registration, empty-SQL rejection. **No schema changes, no migration, no env changes** — this is a pure dependency bump plus a corrected reranker log line. Source-compatible with v2.4.5. See [Changelog → v2.4.6](#v246-2026-12-02).
 - **v2.4.5 — correctness and hardening pass.** Cross-collection `chunk_id` collision fixed, FTS5 `MATCH` input sanitised, `delete_collection` / `clear_collection` made transactional, `RAG_EXPAND_TIMEOUT_SECS` added, several config-zero traps hard-failed, and JSON-RPC 2.0 compliance tightened (`-32700`, `-32601`, notifications). See [Changelog → v2.4.5](#v245-2026-11-30). **No env file changes required** — all defaults match previous behaviour.
-- **v2.4.4 — container build fix.** The `v2.4.3` container image shipped a dummy `fn main() {}` binary (silent CLI, exit 0 with no output). If you pulled that image, delete it locally and re-pull `v2.4.4` or newer:
+- **v2.4.4 — container build fix.** The `v2.4.3` container image shipped a dummy `fn main() {}` binary (silent CLI, exit 0 with no output). If you pulled that image, delete it locally and re-pull `v2.4.6`:
 
   ```bash
   docker rmi ghcr.io/bengtfrost/rag-server:v2.4.3 ghcr.io/bengtfrost/rag-server:latest 2>/dev/null
-  docker pull ghcr.io/bengtfrost/rag-server:v2.4.5
+  docker pull ghcr.io/bengtfrost/rag-server:v2.4.6
   ```
 
   Source builds from the `v2.4.3` tag are unaffected — the Rust crate itself compiles normally. The bug was in the Docker build path only (Containerfile cache-trick + mtime interaction).
@@ -627,6 +629,19 @@ INFO resolved resource paths tokenizer_path=… vec0_extension_path=…
 
 The paths are absolute and reflect the final resolution. If they point somewhere unexpected, see [Configuration → Path resolution](#path-resolution) for the full priority list. Override with `RAG_RESOURCES_DIR` to force a specific root.
 
+### Which llama-server port did the reranker hit?
+
+Since v2.4.6 the log line reports the actual rerank URL:
+
+```
+DEBUG Reranking 25 candidates via http://localhost:11436/rerank
+DEBUG Reranking done: 1 hits above threshold 0.3
+```
+
+Before v2.4.6 the same log said `via Agentgateway...` — which was never true. The reranker talks directly to llama-server on `:11436` (BGE) or `:11437` (Mxbai). Only the query expander and Goose client route through Agentgateway on `:4000`. If the URL shown isn't what you set in `RAG_RERANK_URL`, that's a real signal the env didn't take effect.
+
+When the reranker returns a non-2xx status (say 500), the error is now `HTTP status server error (500 Internal Server Error) for url (http://localhost:11436/rerank)` — not the misleading `Missing 'results' in rerank response`. Look at `ai-bg-rerank`'s stderr for the actual server-side failure.
+
 ### `Error: vec0 extension not found at '<path>'`
 
 Since v2.4.3 the server fails at startup with this exact message when the `vec0` extension can't be located. The message includes the path the resolver settled on — check the three fixes in order:
@@ -647,14 +662,14 @@ Almost certainly the v2.4.3 dummy-binary bug. Check:
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --version
 ```
 
-If that produces **no output and exits 0** (rather than `rag-server 2.4.5`), your local Docker cache is serving the broken v2.4.3 image. Fix:
+If that produces **no output and exits 0** (rather than `rag-server 2.4.6`), your local Docker cache is serving the broken v2.4.3 image. Fix:
 
 ```bash
-docker pull ghcr.io/bengtfrost/rag-server:v2.4.5
+docker pull ghcr.io/bengtfrost/rag-server:v2.4.6
 docker rmi ghcr.io/bengtfrost/rag-server:v2.4.3 ghcr.io/bengtfrost/rag-server:latest 2>/dev/null
 ```
 
-Then use `:v2.4.5` (or re-pull `:latest`, which now points at the working image). Source builds are unaffected — `cargo build --release && ./target/release/rag-server-mcp --version` always worked.
+Then use `:v2.4.6` (or re-pull `:latest`, which now points at the working image). Source builds are unaffected — `cargo build --release && ./target/release/rag-server-mcp --version` always worked.
 
 The root cause: the v2.4.3 Containerfile used the standard dependency-cache trick (`COPY Cargo.toml Cargo.lock` → build dummy `fn main() {}` → `COPY . .` → `cargo build`), and the `COPY . .` preserved source mtimes as _older_ than the dummy binary. Cargo's freshness check skipped the rebuild, and the dummy was `cp`'d to `/usr/local/bin/rag-server-mcp`. Fixed in v2.4.4 by `cargo clean --release -p` + `touch` before the second `cargo build`.
 
@@ -701,6 +716,17 @@ Fixed in v2.4.5. Before that, user text was passed straight into `WHERE docs_fts
 ---
 
 ## 📝 Change Log
+
+### v2.4.6 (2026-12-02)
+
+**Dependency bump — SQLite 3.54.1 — plus reranker log fix and env.example catch-up.**
+
+- **`rusqlite` 0.40.2 → 0.43.0.** Pulls `libsqlite3-sys` 0.38.2 → 0.40.0 with bundled **SQLite 3.53.2 → 3.54.1**, plus transitive `rsqlite-vfs` 0.1.1 → 0.2.0 and `sqlite-wasm-rs` 0.5.5 → 0.6.3. Brings three use-after-free fixes in rusqlite's C API binding (`ChangesetIter::start_strm`, `Connection::column_metadata`, `Filter::in_values`), a memory leak fix on invalid collation/function name registration, and rejection of empty or comment-only SQL. No API changes in this crate's usage surface — **zero code changes required**. Verified against SQLite 3.54.1 with the full smoke test: `vec0.so` loads, ingest/query/hybrid-search all pass, `delete-collection` runs as a single transaction.
+- **Reranker log fix.** `reranker.rs` was logging `"Reranking N candidates via Agentgateway..."`. The reranker has never gone through Agentgateway — it talks directly to llama-server on `:11436` (BGE) or `:11437` (Mxbai). Only the query expander and Goose client route through Agentgateway on `:4000`. The log now prints the actual `rerank_url`, so switching reranker stacks is visible in the logs.
+- **Reranker HTTP error handling.** Added `.error_for_status()?` before parsing the response body. A 4xx/5xx from llama-server now reports `HTTP status server error (500 ...) for url (http://localhost:11436/rerank)` instead of the misleading `Missing 'results' in rerank response`.
+- **Reranker adaptive-skip log.** The skip path now includes the threshold: `"Skipping reranking: only N candidates (threshold: M)"` — so overriding `RAG_RERANK_MIN_CANDIDATES` is visible in the logs.
+- **`env.example` catch-up.** Fixed stale `RAG_DB_PATH` comment (`$XDG_CONFIG_HOME`, not `$XDG_DATA_HOME` — the code uses `dirs::config_dir()`), and added documentation for `RAG_EXPAND_URL`, `RAG_EXPAND_AUTH_TOKEN`, `RAG_EXPAND_TIMEOUT_SECS`, `RAG_TIMEOUT_SECS`, `RAG_BATCH_SIZE`, `RUST_LOG` — all landed in v2.4.5 but weren't in the template.
+- **`Cargo.toml` / `Cargo.lock`** bumped to `2.4.6`. No schema changes, no migration, no env changes. Source-compatible with v2.4.5.
 
 ### v2.4.5 (2026-11-30)
 
@@ -858,7 +884,7 @@ Docker automatically selects the correct architecture when you pull the image.
 | -------------- | ------------------------------------------------------------- |
 | `latest`       | Most recent build from the `master` branch.                   |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks. Deterministic.      |
-| `vX.Y.Z`       | Semantic version extracted from `Cargo.toml` (e.g. `v2.4.5`). |
+| `vX.Y.Z`       | Semantic version extracted from `Cargo.toml` (e.g. `v2.4.6`). |
 
 ### Container registry
 
@@ -873,8 +899,8 @@ Docker automatically selects the correct architecture when you pull the image.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version — v2.4.4 is the first fully working image;
-# v2.4.5 is the current release
-docker pull ghcr.io/bengtfrost/rag-server:v2.4.5
+# v2.4.6 is the current release
+docker pull ghcr.io/bengtfrost/rag-server:v2.4.6
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
