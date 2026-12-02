@@ -26,10 +26,7 @@ pub async fn rerank(
             .collect());
     }
 
-    debug!(
-        "Reranking {} candidates via Agentgateway...",
-        documents.len()
-    );
+    debug!("Reranking {} candidates via {rerank_url}", documents.len());
 
     let payload = json!({
         "model": cfg.rerank_model,
