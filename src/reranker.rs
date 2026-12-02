@@ -17,7 +17,11 @@ pub async fn rerank(
 
     let min_candidates = cfg.rerank_min_candidates.unwrap_or(3);
     if documents.len() <= min_candidates {
-        debug!("Skipping reranking: only {} candidates", documents.len());
+        debug!(
+            "Skipping reranking: only {} candidates (threshold: {})",
+            documents.len(),
+            min_candidates
+        );
         return Ok(documents
             .iter()
             .enumerate()
@@ -39,7 +43,8 @@ pub async fn rerank(
         .json(&payload)
         .timeout(std::time::Duration::from_secs(cfg.timeout_secs))
         .send()
-        .await?;
+        .await?
+        .error_for_status()?;
 
     let data: serde_json::Value = resp.json().await?;
     let results = data["results"]
