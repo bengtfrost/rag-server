@@ -122,23 +122,25 @@ sqlite3 ~/.config/rag-server/vectors.db \
 
 ## ⚙️ Configuration
 
-The server defaults to optimized values for a 16 GB U-series workstation, overridable via environment variables. A **tracked `env.example`** is provided at the repo root as a template — copy it to `~/.config/rag-server/env`, fill in only the values you need to override, `chmod 600`, and `source` it before launching.
+The **compiled defaults** in `config.rs` are universal-safe and work on any hardware. A **tracked `env.example`** at the repo root provides hardware presets (small iGPU, mid iGPU, discrete GPU) plus recommended defaults for each class — copy it to `~/.config/rag-server/env`, `chmod 600`, and `source` it before launching. The template defaults to the **small-iGPU preset** (Intel Gen9 / AMD Vega / 15–28 W), which also works well on most 16 GB systems with a browser open.
 
 ### Runtime overrides (`~/.config/rag-server/env`)
 
 ```bash
-# ~/.config/rag-server/env — only set what you actually need to override.
-# The template env.example at the repo root lists everything with defaults.
+# ~/.config/rag-server/env — cp env.example and go. These are the shipped defaults
+# (small-iGPU preset: Intel Gen9 / AMD Vega / 15-28 W — also fine on most 16 GB systems).
 
-export RAG_EMBED_MODEL="local-llama-server-embed"
-export RAG_RERANK_MODEL="local-llama-server-rerank"
-export RAG_RERANK_URL="http://127.0.0.1:11436/rerank"
-export RAG_RERANK_K=10
-export RAG_RERANK_MIN_CANDIDATES=3
-export RAG_MAX_CONCURRENT_FILES=4
-export RAG_MAX_CONCURRENT_REQUESTS=4
+export RAG_CHUNK_SIZE=512
+export RAG_CHUNK_OVERLAP=75
+export RAG_MAX_CONCURRENT_REQUESTS=2
+export RAG_RERANK_K=5
+export RAG_RERANK_MODEL=local-llama-server-rerank-2   # mxbai (English, ~2x faster)
 
-# Observability. Logs go to stderr; stdout is the JSON-RPC wire.
+# For Swedish legal queries, override to the multilingual BGE reranker:
+#   export RAG_RERANK_MODEL=local-llama-server-rerank
+
+# Aggressive small-iGPU, mid-iGPU, and discrete-GPU presets are documented at
+# the bottom of env.example. Observability: logs go to stderr; stdout is the wire.
 # export RUST_LOG="rag_server_mcp=debug,info"
 ```
 
@@ -151,6 +153,13 @@ $EDITOR ~/.config/rag-server/env
 ```
 
 ### Environment Variables Reference
+
+> **Note:** the table shows **compiled-in defaults** (`config.rs`). The tracked
+> `env.example` ships with a **small-iGPU preset** that overrides several of
+> these for lower latency on 15–28 W hardware: `RAG_CHUNK_SIZE=512`,
+> `RAG_CHUNK_OVERLAP=75`, `RAG_RERANK_K=5`, `RAG_RERANK_MODEL=local-llama-server-rerank-2`
+> (mxbai, English-optimised). See the presets section at the bottom of
+> `env.example` for the full list and mid-iGPU / discrete-GPU alternatives.
 
 | Variable                      | Default Value                                                                                           | Description                                                                                                                                  |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -173,7 +182,7 @@ $EDITOR ~/.config/rag-server/env
 | `RAG_RERANK_K`                | `15`                                                                                                    | Number of ANN candidates retrieved before reranking.                                                                                       |
 | `RAG_RERANK_MIN_SCORE`        | `0.3`                                                                                                   | Minimum relevance score to keep.                                                                                                            |
 | `RAG_MAX_CONCURRENT_FILES`    | `4`                                                                                                     | Parallelism when ingesting directories.                                                                                                     |
-| `RAG_MAX_CONCURRENT_REQUESTS` | `4`                                                                                                     | Max parallel HTTP requests for embeddings. Must be > 0 if set.                                                                              |
+| `RAG_MAX_CONCURRENT_REQUESTS` | `2`                                                                                                     | Max parallel HTTP requests for embeddings. Must be > 0 if set.                                                                              |
 | `RAG_RERANK_MIN_CANDIDATES`   | `3`                                                                                                     | Skip reranking if fewer candidates (adaptive). Must be > 0 if set.                                                                          |
 | `RUST_LOG`                    | `rag_server_mcp=debug,info`                                                                             | `tracing` filter. Set to `info`, `debug`, `trace`, or a per-target filter.                                                                  |
 
@@ -459,7 +468,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.4.7`).                    |
+| `vX.Y.Z`       | Semantic version ((e.g. `v2.4.8`)).                    |
 
 ### How to use the container
 
@@ -468,7 +477,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.4.7
+docker pull ghcr.io/bengtfrost/rag-server:v2.4.8
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
