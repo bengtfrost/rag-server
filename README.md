@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.7
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.8
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
