@@ -218,7 +218,15 @@ pub async fn ingest_directory(
                 }
 
                 let action = if force { "re-indexed" } else { "indexed" };
-                Ok((chunks.len(), format!("{} segment {}", chunks.len(), action)))
+                let noun = if chunks.len() == 1 {
+                    "segment"
+                } else {
+                    "segments"
+                };
+                Ok((
+                    chunks.len(),
+                    format!("{} {} {}", chunks.len(), noun, action),
+                ))
             }
             .await;
 

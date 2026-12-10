@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.8
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.9
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -339,7 +339,7 @@ Typical output:
 
 ```
 Directory indexing complete. 18 files · 42 chunks · collection: 'rag-server-mcp-files'
-  ✓ db.rs: 8 segment re-indexed
+  ✓ db.rs: 8 segments re-indexed
   ✓ tools/query.rs: 1 segment re-indexed
   ...
 ```
@@ -468,7 +468,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version ((e.g. `v2.4.8`)).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.4.9`).                    |
 
 ### How to use the container
 
@@ -477,7 +477,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.4.8
+docker pull ghcr.io/bengtfrost/rag-server:v2.4.9
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
