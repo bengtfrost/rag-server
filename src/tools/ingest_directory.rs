@@ -1,9 +1,11 @@
 use clap::Args;
 use futures::future::join_all;
 use serde::Deserialize;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{Mutex, Semaphore};
-use tracing::debug;
+use tracing::{debug, warn};
+use walkdir::WalkDir;
 
 use crate::chunker::chunk_text_exact;
 use crate::config::Config;
@@ -11,7 +13,32 @@ use crate::db::Db;
 use crate::embedder::get_embeddings;
 use crate::extractor::extract_text_from_file;
 
-const DEFAULT_EXTENSIONS: &[&str] = &[".txt", ".pdf", ".md", ".rst", ".text"];
+/// Broad default covering prose, Rust, config, shell, and SQL — matching the
+/// "Legal & Code Intelligence" role. Extend with `--extensions py,go,...`
+/// for other languages.
+const DEFAULT_EXTENSIONS: &[&str] = &[
+    // Prose / docs
+    ".txt", ".pdf", ".md", ".rst", ".text", // Rust
+    ".rs",   // Config / manifests
+    ".toml", ".yaml", ".yml", ".json", // Shell
+    ".sh", ".bash", ".zsh", // SQL
+    ".sql",
+];
+
+/// Directories that almost never want ingesting. Combined with the
+/// hidden-dir skip (any name starting with `.`), this covers the usual
+/// noise: `.git`, `.venv`, `.next`, `target`, `node_modules`, etc.
+const SKIP_DIR_NAMES: &[&str] = &[
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+];
 
 #[derive(Debug, Deserialize, Args)]
 pub struct IngestDirectoryArgs {
@@ -28,6 +55,11 @@ pub struct IngestDirectoryArgs {
     #[arg(short, long)]
     #[serde(default)]
     pub force: bool,
+    /// Only index files directly inside `--directory-path`; skip subdirectories.
+    /// Recursion is the default since v2.4.7.
+    #[arg(long)]
+    #[serde(default)]
+    pub no_recursive: bool,
 }
 
 fn default_encoding() -> String {
@@ -41,74 +73,79 @@ pub async fn ingest_directory(
     args: IngestDirectoryArgs,
 ) -> anyhow::Result<String> {
     let dir_path = &args.directory_path;
-    if !std::path::Path::new(dir_path).is_dir() {
+    if !Path::new(dir_path).is_dir() {
         return Err(anyhow::anyhow!("Directory not found: {dir_path}"));
     }
 
-    let exts: Vec<String> = args.file_extensions.clone().unwrap_or_else(|| {
-        DEFAULT_EXTENSIONS
-            .iter()
-            .map(std::string::ToString::to_string)
-            .collect()
-    });
-    let exts_set: std::collections::HashSet<String> = exts
-        .iter()
-        .map(|e| {
-            if e.starts_with('.') {
-                e.clone()
-            } else {
-                format!(".{e}")
-            }
-        })
-        .collect();
-
-    let entries = std::fs::read_dir(dir_path)?;
-    let mut files = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file()
-            && let Some(ext) = path.extension().and_then(|e| e.to_str())
-        {
-            let ext_with_dot = format!(".{}", ext.to_lowercase());
-            if exts_set.contains(&ext_with_dot) {
-                files.push(path.to_string_lossy().to_string());
+    // Reject `--extensions src/tools` early — that's a path, not an extension,
+    // and the previous silent "no files found" was confusing.
+    if let Some(raw) = &args.file_extensions {
+        for e in raw {
+            if e.contains('/') || e.contains('\\') {
+                anyhow::bail!(
+                    "--extensions expects file extensions like 'rs,toml,pdf', \
+                     not path components. Got: '{e}'. \
+                     Subdirectories are walked automatically \
+                     (pass --no-recursive to disable)."
+                );
             }
         }
     }
+
+    // Normalize user extensions to dot-prefixed lowercase; keep DEFAULT as-is.
+    let exts_set: std::collections::HashSet<String> = args
+        .file_extensions
+        .clone()
+        .unwrap_or_else(|| {
+            DEFAULT_EXTENSIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        })
+        .into_iter()
+        .map(|e| {
+            let trimmed = e.trim().trim_start_matches('.');
+            format!(".{}", trimmed.to_lowercase())
+        })
+        .filter(|e| e.len() > 1) // discard a bare "."
+        .collect();
+
+    if exts_set.is_empty() {
+        anyhow::bail!("--extensions produced an empty list after normalization");
+    }
+
+    let recursive = !args.no_recursive;
+    let files = collect_files(dir_path, &exts_set, recursive);
+
     if files.is_empty() {
         let exts_str = exts_set.iter().cloned().collect::<Vec<_>>().join(", ");
+        let suffix = if recursive { "" } else { " (non-recursive)" };
         return Ok(format!(
-            "No files with extensions [{exts_str}] found in {dir_path}."
+            "No files with extensions [{exts_str}] found in {dir_path}{suffix}."
         ));
     }
 
     debug!(
-        "Directory indexing starting: {} files in '{}' (force={})...",
+        "Directory indexing starting: {} files in '{}' (recursive={}, force={})...",
         files.len(),
         dir_path,
+        recursive,
         args.force
     );
+
     {
         let db_guard = db.lock().await;
         db_guard.insert_collection(&args.collection)?;
     }
 
-    // Use the *absolute path* (lowercased) as doc_id — same scheme as ingest_file.
-    // This avoids collisions between README.md vs readme.md and between
-    // different directories sharing a filename.
-    //
-    // `fp` is only needed while building this vector; the pushed tuple does
-    // not carry it, so we avoid a per-file PathBuf clone that would be dead.
-    let mut prepared = Vec::new();
+    // Phase 1 — extract + chunk (sequential; the chunker parallelizes token
+    // counting internally for large inputs). Any per-file error here is
+    // captured as a friendly message rather than aborting the run.
+    let root = Path::new(dir_path);
+    let mut prepared = Vec::with_capacity(files.len());
     for fp in &files {
-        let display_name = std::path::Path::new(fp)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let abs =
-            std::path::absolute(fp).unwrap_or_else(|_| std::path::Path::new(fp).to_path_buf());
+        let display_name = relative_display(root, fp);
+        let abs = std::path::absolute(fp).unwrap_or_else(|_| Path::new(fp).to_path_buf());
         let doc_id = abs.to_string_lossy().to_lowercase();
 
         match extract_text_from_file(fp, Some(&args.encoding)) {
@@ -139,9 +176,15 @@ pub async fn ingest_directory(
         }
     }
 
-    let sem = Arc::new(Semaphore::new(cfg.max_concurrent_files));
-    let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<(String, usize, String)>>> =
-        Vec::new();
+    // Phase 2 — embed + insert, capped by max_concurrent_files.
+    //
+    // The task's return type is `(String, anyhow::Result<(usize, String)>)` so
+    // the filename survives even when the work fails. Previously errors from
+    // get_embeddings / insert_chunks were reported as `✗ file: <error>`,
+    // losing which file actually failed.
+    let sem = Arc::new(Semaphore::new(cfg.max_concurrent_files.max(1)));
+    let mut tasks: Vec<tokio::task::JoinHandle<(String, anyhow::Result<(usize, String)>)>> =
+        Vec::with_capacity(prepared.len());
 
     for (display_name, doc_id, chunks, err) in prepared {
         let db = Arc::clone(db);
@@ -153,65 +196,144 @@ pub async fn ingest_directory(
         let permit = sem.clone().acquire_owned().await.unwrap();
         tasks.push(tokio::spawn(async move {
             let _permit = permit;
-            if let Some(e) = err {
-                return Ok((display_name, 0, format!("error – {e}")));
-            }
-            if chunks.is_empty() {
-                return Ok((display_name, 0, "empty file".to_string()));
-            }
-            {
-                let db_guard = db.lock().await;
-                if db_guard.doc_exists(&collection, &doc_id)? && !force {
-                    return Ok((display_name, 0, "already indexed".to_string()));
+
+            let outcome: anyhow::Result<(usize, String)> = async {
+                if let Some(e) = err {
+                    return Ok((0, format!("error – {e}")));
                 }
-            }
+                if chunks.is_empty() {
+                    return Ok((0, "empty file".to_string()));
+                }
+                {
+                    let db_guard = db.lock().await;
+                    if db_guard.doc_exists(&collection, &doc_id)? && !force {
+                        return Ok((0, "already indexed".to_string()));
+                    }
+                }
 
-            let embeddings = get_embeddings(&client, &cfg, &chunks, &doc_id).await?;
-            {
-                let mut db_guard = db.lock().await;
-                db_guard.insert_chunks(&collection, &doc_id, &chunks, &embeddings)?;
-            }
+                let embeddings = get_embeddings(&client, &cfg, &chunks, &doc_id).await?;
+                {
+                    let mut db_guard = db.lock().await;
+                    db_guard.insert_chunks(&collection, &doc_id, &chunks, &embeddings)?;
+                }
 
-            let action = if force { "re-indexed" } else { "indexed" };
-            Ok((
-                display_name,
-                chunks.len(),
-                format!("{} segment {}", chunks.len(), action),
-            ))
+                let action = if force { "re-indexed" } else { "indexed" };
+                Ok((chunks.len(), format!("{} segment {}", chunks.len(), action)))
+            }
+            .await;
+
+            (display_name, outcome)
         }));
     }
 
     let results = join_all(tasks).await;
     let mut result_lines = Vec::new();
-    let mut total_segments = 0;
+    let mut total_segments = 0usize;
+    let mut success_count = 0usize;
+    let mut failure_count = 0usize;
+
     for res in results {
         match res {
-            Ok(Ok((filename, seg, msg))) => {
+            Ok((filename, Ok((seg, msg)))) => {
                 total_segments += seg;
-                let prefix = if seg > 0 {
-                    "✓"
-                } else if msg.contains("already indexed") || msg.contains("skipped") {
-                    "⚠"
+                if seg > 0 {
+                    success_count += 1;
+                    result_lines.push(format!("  ✓ {filename}: {msg}"));
+                } else if msg.contains("already indexed") {
+                    success_count += 1;
+                    result_lines.push(format!("  ⚠ {filename}: {msg}"));
                 } else {
-                    "✗"
-                };
-                result_lines.push(format!("  {prefix} {filename}: {msg}"));
+                    // empty file / read error / chunking error — filename preserved
+                    failure_count += 1;
+                    result_lines.push(format!("  ✗ {filename}: {msg}"));
+                }
             }
-            Ok(Err(e)) => {
-                result_lines.push(format!("  ✗ file: {e}"));
+            Ok((filename, Err(e))) => {
+                failure_count += 1;
+                result_lines.push(format!("  ✗ {filename}: {e}"));
             }
             Err(e) => {
+                failure_count += 1;
                 result_lines.push(format!("  ✗ task panic: {e}"));
             }
         }
     }
 
+    // Build a files-summary that distinguishes "all succeeded" from
+    // "some failed". Skipped-because-already-indexed counts as success —
+    // the file is still in the collection, which is what the user cares
+    // about. failure_count only counts genuine errors.
+    let files_summary = if failure_count == 0 {
+        format!("{} files", files.len())
+    } else {
+        format!("{success_count} of {} files indexed", files.len())
+    };
+
     let summary = format!(
-        "Directory indexing complete. {} files · {} chunks · collection: '{}'",
-        files.len(),
-        total_segments,
-        args.collection
+        "Directory indexing complete. {files_summary} · {total_segments} chunks · collection: '{}'",
+        args.collection,
     );
     debug!("{}", summary);
     Ok(summary + "\n" + &result_lines.join("\n"))
+}
+
+/// Walk `dir` and return all files matching `exts_set`, honoring the
+/// recursive / non-recursive flag and skipping noise directories.
+fn collect_files(
+    dir: &str,
+    exts_set: &std::collections::HashSet<String>,
+    recursive: bool,
+) -> Vec<String> {
+    let walker = if recursive {
+        WalkDir::new(dir).follow_links(false)
+    } else {
+        WalkDir::new(dir).max_depth(1).follow_links(false)
+    };
+
+    walker
+        .into_iter()
+        .filter_entry(|e| {
+            // Depth 0 is the root itself — never skip it. Otherwise, skip
+            // hidden dirs (`.git`, `.venv`, ...) and known noise dirs.
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                if name.starts_with('.') {
+                    return false;
+                }
+                if SKIP_DIR_NAMES.iter().any(|skip| *skip == &*name) {
+                    return false;
+                }
+            }
+            true
+        })
+        .filter_map(|entry| match entry {
+            Ok(e) => Some(e),
+            Err(err) => {
+                warn!("Walk error: {err}");
+                None
+            }
+        })
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| format!(".{}", x.to_lowercase()))
+                .is_some_and(|x| exts_set.contains(&x))
+        })
+        .map(|e| e.path().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Display name for output — relative to the walk root when possible so
+/// `src/tools/query.rs` doesn't collapse to `query.rs` (which would collide
+/// with `src/query.rs` if one existed). Falls back to the full path if
+/// `strip_prefix` fails (unusual but possible on some filesystems).
+fn relative_display(root: &Path, file: &str) -> String {
+    let p = Path::new(file);
+    p.strip_prefix(root)
+        .map_or_else(|_| file.to_string(), |s| s.display().to_string())
 }

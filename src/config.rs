@@ -60,6 +60,11 @@ pub struct Config {
     pub max_concurrent_requests: Option<usize>,
     pub rerank_min_candidates: Option<usize>,
 
+    /// Number of retry attempts for failed embedding HTTP requests
+    /// (5xx / 429 / network). 0 = no retries. Capped wait per attempt
+    /// is 10 s. New in v2.4.7.
+    pub embed_max_retries: u32,
+
     /// Bearer token sent to `expand_url`. `None` = no `Authorization`
     /// header.
     pub expand_auth_token: Option<String>,
@@ -102,6 +107,7 @@ impl Config {
 
             max_concurrent_requests: env_parse_opt("RAG_MAX_CONCURRENT_REQUESTS"),
             rerank_min_candidates: env_parse_opt("RAG_RERANK_MIN_CANDIDATES"),
+            embed_max_retries: env_parse("RAG_EMBED_MAX_RETRIES", 3),
             expand_auth_token: env_nonempty("RAG_EXPAND_AUTH_TOKEN"),
         };
 

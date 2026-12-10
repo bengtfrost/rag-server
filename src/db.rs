@@ -141,14 +141,17 @@ impl Db {
         Ok(())
     }
 
-    pub fn list_collections(&self) -> Result<Vec<(String, i64)>> {
+    pub fn list_collections(&self) -> Result<Vec<(String, i64, i64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.name, COUNT(DISTINCT d.parent_id)
+            "SELECT c.name,
+                    COUNT(DISTINCT d.parent_id) AS doc_count,
+                    COUNT(d.id) AS chunk_count
              FROM collections c
              LEFT JOIN docs d ON c.name = d.collection
-             GROUP BY c.name",
+             GROUP BY c.name
+             ORDER BY c.name",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         let mut res = Vec::new();
         for r in rows {
             res.push(r?);

@@ -1,6 +1,6 @@
 [package]
 name = "rag-server-mcp"
-version = "2.4.6"
+version = "2.4.7"
 edition = "2024"
 rust-version = "1.100"
 description = "Sovereign, high-performance RAG MCP server written in Rust for local code and legal search."
@@ -38,6 +38,9 @@ futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
+
+# Recursive directory walking for ingest-directory
+walkdir = "2"
 
 # Optimizations
 rayon = "1.10"
