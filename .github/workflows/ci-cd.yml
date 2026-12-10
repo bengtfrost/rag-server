@@ -3,13 +3,17 @@ name: CI/CD Pipeline
 on:
   push:
     branches: [master]
+    tags: ["v*"]
   pull_request:
     branches: [master]
   workflow_dispatch:
 
+# Tag builds produce release images and must never be cancelled by a
+# branch push. Branch pushes still cancel each other so rapid WIP
+# iterations don't queue redundant runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   REGISTRY: ghcr.io
