@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.4.9
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.5.0
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -468,7 +468,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.4.9`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.5.0`).                    |
 
 ### How to use the container
 
@@ -477,7 +477,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.4.9
+docker pull ghcr.io/bengtfrost/rag-server:v2.5.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -485,6 +485,21 @@ docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
 # Run in foreground (STDIO MCP server mode)
 docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ```
+
+---
+
+## 📝 Changelog
+
+### v2.5.0 — 2026-12-11
+
+Four SQLite-level changes in `src/db.rs`. No API surface changes, no new dependencies, transaction boundaries unchanged.
+
+- **WAL journal + `synchronous=NORMAL`** — `journal_mode = WAL` and `synchronous = NORMAL` set on connection open. Readers no longer block during writes; the long-lived MCP server sees consistent query latency even mid-ingest. The relaxed synchronous mode is safe for an index that can be rebuilt from source.
+- **Query-cache invalidation on every write path** — `insert_chunks`, `replace_chunks_batch`, `delete_documents`, `delete_collection`, and `clear_collection` now call `QUERY_CACHE.clear()` **after commit**. Previously `cache.rs` exposed `clear()` with no caller, so the 5-minute TTL was the only thing preventing stale hits; writes within the TTL could return outdated results.
+- **Page-cache and mmap tuning** — `PRAGMA cache_size = -32000` (32 MB) and `PRAGMA mmap_size = 268435456` (256 MB) on open. Hot pages stay in RAM and the kernel serves reads via mmap, cutting page-fault cost on repeated queries. Both pragmas are per-connection and silently no-op on platforms without mmap support.
+- **`prepare_cached()` on read paths** — `search`, `bm25_search`, `hybrid_search`, `get_chunk_texts`, and `existing_doc_ids` no longer re-parse SQL on every call. Fixed-shape queries (`search`, `bm25_search`) hit the statement cache 100 % after warmup; variable-arity queries (`get_chunk_texts`, `existing_doc_ids`) key on placeholder count and stay warm for typical `k` values.
+
+Deferred to a later release: batched `ingest_directory` (single `get_embeddings` across files). Needs a per-file fallback path to preserve error granularity — out of scope for this cut.
 
 ---
 

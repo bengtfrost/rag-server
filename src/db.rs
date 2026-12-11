@@ -2,6 +2,8 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
+use crate::cache::QUERY_CACHE;
+
 pub struct Db {
     conn: Connection,
 }
@@ -14,6 +16,19 @@ impl Db {
                 | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+
+        // WAL + NORMAL synchronous: readers and writers no longer block each
+        // other, and we trade a small crash-safety window for a large
+        // throughput win on a single-writer RAG workload.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+
+        // 32 MB page cache + 256 MB memory-mapped I/O. Hot pages stay in RAM
+        // across queries — big win on repeated searches from the long-lived
+        // MCP server. Both pragmas are per-connection and silently no-op on
+        // platforms without mmap support.
+        conn.pragma_update(None, "cache_size", -32_000_i64)?;
+        conn.pragma_update(None, "mmap_size", 268_435_456_i64)?;
 
         let ext_path = resolve_vec_extension();
 
@@ -130,6 +145,7 @@ impl Db {
         tx.execute("DELETE FROM vectors WHERE collection = ?", [name])?;
         tx.execute("DELETE FROM collections WHERE name = ?", [name])?;
         tx.commit()?;
+        QUERY_CACHE.clear();
         Ok(())
     }
 
@@ -138,6 +154,7 @@ impl Db {
         tx.execute("DELETE FROM docs WHERE collection = ?", [name])?;
         tx.execute("DELETE FROM vectors WHERE collection = ?", [name])?;
         tx.commit()?;
+        QUERY_CACHE.clear();
         Ok(())
     }
 
@@ -184,7 +201,7 @@ impl Db {
         let sql = format!(
             "SELECT DISTINCT parent_id FROM docs WHERE collection = ? AND parent_id IN ({ph})"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
         params_vec.push(&collection);
         for id in ids {
@@ -204,6 +221,7 @@ impl Db {
         for doc_id in doc_ids {
             delete_doc_chunks(&self.conn, collection, doc_id)?;
         }
+        QUERY_CACHE.clear();
         Ok(())
     }
 
@@ -219,6 +237,7 @@ impl Db {
         let tx = self.conn.transaction()?;
         Self::insert_chunks_inner(&tx, coll, parent_id, chunks, embs)?;
         tx.commit()?;
+        QUERY_CACHE.clear();
         Ok(())
     }
 
@@ -232,6 +251,7 @@ impl Db {
             Self::insert_chunks_inner(&tx, collection, doc_id, chunks, embs)?;
         }
         tx.commit()?;
+        QUERY_CACHE.clear();
         Ok(())
     }
 
@@ -276,7 +296,7 @@ impl Db {
         }
         let placeholders = chunk_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let query = format!("SELECT id, text, parent_id FROM docs WHERE id IN ({placeholders})");
-        let mut stmt = self.conn.prepare(&query)?;
+        let mut stmt = self.conn.prepare_cached(&query)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk_ids.iter()), |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
@@ -301,7 +321,7 @@ impl Db {
     ) -> Result<Vec<(String, String, f32)>> {
         let emb_json = serde_json::to_string(&emb)?;
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT v.id, d.text, v.distance
              FROM vectors v
              JOIN docs d ON v.id = d.id
@@ -328,7 +348,7 @@ impl Db {
         if safe_query.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, bm25(docs_fts) as score
          FROM docs_fts
          WHERE docs_fts MATCH ?1 AND collection = ?2
