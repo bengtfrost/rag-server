@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.5.0
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.5.1
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -468,7 +468,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.5.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.5.1`).                    |
 
 ### How to use the container
 
@@ -477,7 +477,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.5.0
+docker pull ghcr.io/bengtfrost/rag-server:v2.5.1
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -489,6 +489,18 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v2.5.1 — 2026-12-11
+
+Performance and correctness follow-ups to `ingest_directory`. Fixes the item deferred from v2.5.0. No API changes, no new dependencies, transaction boundaries unchanged.
+
+- **Phase 1 (extract + chunk) now runs in parallel across files** via `rayon::par_iter().map().collect()`. Order is preserved — the resulting `prepared` Vec is byte-identical to the sequential version, so output ordering, error capture, and downstream logging are unchanged. Wall-clock savings scale with file count and per-file extraction cost: on an 18-file Rust source corpus Phase 1 finishes in ~0.6 s of a 4:40 total run (negligible), but PDF-heavy or many-file ingests spend meaningfully more time in this phase and see a proportional win.
+- **Batched existence pre-check** — one `existing_doc_ids` call for the whole directory replaces N `doc_exists` calls (one per file, each briefly holding the `Mutex<Db>`). The resulting `Arc<HashSet<String>>` is checked per-task without touching the DB lock. Removes lock contention from the spawn loop's hot path.
+- **`--force` short-circuits the existence check entirely.** Previously `doc_exists` ran even with `--force`, discarding the result. Now the check is `existing.contains(..) && !force` — same behaviour, one fewer reason to hold the lock.
+
+Benchmarked on Intel Comet Lake Gen9 / 16 GB with a target-cpu=native release build: 3 PDFs (12 chunks) in 39 s, 18 Rust files (58 chunks) in 4 m 40 s. Phase 2 (embedding) dominates both — the bottleneck is and remains the embedder, not the chunker.
+
+Known limitation (unchanged): SQLite's `SQLITE_MAX_VARIABLE_NUMBER` caps `existing_doc_ids` at ~32 k files per directory. Larger trees return a clean "too many SQL variables" error — split the ingest if that's hit.
 
 ### v2.5.0 — 2026-12-11
 

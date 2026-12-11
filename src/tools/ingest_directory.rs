@@ -1,5 +1,6 @@
 use clap::Args;
 use futures::future::join_all;
+use rayon::prelude::*;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
@@ -138,43 +139,61 @@ pub async fn ingest_directory(
         db_guard.insert_collection(&args.collection)?;
     }
 
-    // Phase 1 — extract + chunk (sequential; the chunker parallelizes token
-    // counting internally for large inputs). Any per-file error here is
-    // captured as a friendly message rather than aborting the run.
+    // Phase 1 — extract + chunk (parallel across files; each file is
+    // independent, and both extract and chunk are CPU-bound). `par_iter`
+    // preserves input order in the collected `Vec`, so output ordering is
+    // unchanged. Per-file errors are captured as a friendly message rather
+    // than aborting the run.
     let root = Path::new(dir_path);
-    let mut prepared = Vec::with_capacity(files.len());
-    for fp in &files {
-        let display_name = relative_display(root, fp);
-        let abs = std::path::absolute(fp).unwrap_or_else(|_| Path::new(fp).to_path_buf());
-        let doc_id = abs.to_string_lossy().to_lowercase();
+    let prepared: Vec<(String, String, Vec<String>, Option<String>)> = files
+        .par_iter()
+        .map(|fp| {
+            let display_name = relative_display(root, fp);
+            let abs = std::path::absolute(fp).unwrap_or_else(|_| Path::new(fp).to_path_buf());
+            let doc_id = abs.to_string_lossy().to_lowercase();
 
-        match extract_text_from_file(fp, Some(&args.encoding)) {
-            Ok(text) => match chunk_text_exact(
-                &text,
-                cfg.chunk_size,
-                cfg.chunk_overlap,
-                &cfg.tokenizer_path,
-            ) {
-                Ok(chunks) => {
-                    debug!(
-                        "  Chunked: '{}' (doc_id='{}') → {} chunks",
-                        display_name,
-                        doc_id,
-                        chunks.len()
-                    );
-                    prepared.push((display_name, doc_id, chunks, None));
-                }
+            match extract_text_from_file(fp, Some(&args.encoding)) {
+                Ok(text) => match chunk_text_exact(
+                    &text,
+                    cfg.chunk_size,
+                    cfg.chunk_overlap,
+                    &cfg.tokenizer_path,
+                ) {
+                    Ok(chunks) => {
+                        debug!(
+                            "  Chunked: '{}' (doc_id='{}') → {} chunks",
+                            display_name,
+                            doc_id,
+                            chunks.len()
+                        );
+                        (display_name, doc_id, chunks, None)
+                    }
+                    Err(e) => {
+                        debug!("  Error chunking '{}': {}", display_name, e);
+                        (display_name, doc_id, Vec::new(), Some(e.to_string()))
+                    }
+                },
                 Err(e) => {
-                    debug!("  Error chunking '{}': {}", display_name, e);
-                    prepared.push((display_name, doc_id, Vec::new(), Some(e.to_string())));
+                    debug!("  Error reading '{}': {}", display_name, e);
+                    (display_name, doc_id, Vec::new(), Some(e.to_string()))
                 }
-            },
-            Err(e) => {
-                debug!("  Error reading '{}': {}", display_name, e);
-                prepared.push((display_name, doc_id, Vec::new(), Some(e.to_string())));
             }
-        }
-    }
+        })
+        .collect();
+
+    // Batched existence pre-check — one DB round-trip for the whole directory
+    // instead of one per file. A doc that appears between this check and the
+    // per-file task is simply re-indexed (`insert_chunks_inner` deletes old
+    // chunks first, so it's idempotent) — the only cost of that race is
+    // redundant embedding work, never a duplicate. If this query itself
+    // fails, the whole run aborts: DB errors on the read path are fatal, and
+    // failing here is preferable to embedding N files then discovering the
+    // DB is unreachable.
+    let existing: Arc<std::collections::HashSet<String>> = {
+        let all_ids: Vec<String> = prepared.iter().map(|(_, id, _, _)| id.clone()).collect();
+        let db_guard = db.lock().await;
+        Arc::new(db_guard.existing_doc_ids(&args.collection, &all_ids)?)
+    };
 
     // Phase 2 — embed + insert, capped by max_concurrent_files.
     //
@@ -191,6 +210,7 @@ pub async fn ingest_directory(
         let cfg = cfg.clone();
         let client = client.clone();
         let sem = Arc::clone(&sem);
+        let existing = Arc::clone(&existing);
         let collection = args.collection.clone();
         let force = args.force;
         let permit = sem.clone().acquire_owned().await.unwrap();
@@ -204,11 +224,8 @@ pub async fn ingest_directory(
                 if chunks.is_empty() {
                     return Ok((0, "empty file".to_string()));
                 }
-                {
-                    let db_guard = db.lock().await;
-                    if db_guard.doc_exists(&collection, &doc_id)? && !force {
-                        return Ok((0, "already indexed".to_string()));
-                    }
+                if existing.contains(&doc_id) && !force {
+                    return Ok((0, "already indexed".to_string()));
                 }
 
                 let embeddings = get_embeddings(&client, &cfg, &chunks, &doc_id).await?;
