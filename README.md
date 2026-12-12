@@ -59,7 +59,7 @@ graph TD
 - **BGE-M3 (:11435):** High-quality multilingual embeddings for semantic search.
 - **Reranker (:11436 / :11437):** Cross-encoder models for precision reranking (BGE for Swedish, Mxbai for English).
 - **SQLite-Vec + FTS5:** Vector search + BM25 keyword search in the same database.
-- **Coarse int8 index (opt-in):** Collections created with `--rescore` (or opted in later via `enable-rescore`) maintain a `vectors_coarse` table and query via two-stage coarse-KNN + exact-rescore, ~24× faster on large corpora with 1/32 storage.
+- **Coarse int8 index (opt-in):** Collections created with `--rescore` (or opted in later via `enable-rescore`) maintain a `vectors_coarse` table and route queries through two-stage coarse-KNN + exact-rescore. The coarse copy is int8-quantised f32 — roughly 1/32 the storage of the exact vectors — and the fork's own benchmarks report ~24× retrieval speedup.
 - **Query Cache:** In-memory LRU cache with 5-minute TTL.
 - **Agentgateway (:4000):** Optional HTTP proxy; **not required** for the RAG server to function.
 
@@ -235,8 +235,7 @@ $EDITOR ~/.config/rag-server/env
 | `RAG_MAX_CONCURRENT_FILES`    | `4`                                                                                                     | Parallelism when ingesting directories.                                                                                                     |
 | `RAG_MAX_CONCURRENT_REQUESTS` | `2`                                                                                                     | Max parallel HTTP requests for embeddings. Must be > 0 if set.                                                                              |
 | `RAG_RERANK_MIN_CANDIDATES`   | `3`                                                                                                     | Skip reranking if fewer candidates (adaptive). Must be > 0 if set.                                                                          |
-| `RAG_RESCORE_OVERSAMPLE` | `8` | Shortlist multiplier for per-collection int8 rescore (v2.6.0+). Only consulted for collections with rescore enabled. Coarse pass returns `top_k * RAG_RESCORE_OVERSAMPLE` candidates, then exact f32 rescore keeps `top_k`. Must be > 0. 
-                                                |
+| `RAG_RESCORE_OVERSAMPLE`      | `8`                                                                                                     | Shortlist multiplier for per-collection int8 rescore (v2.6.0+). Only consulted for collections with rescore enabled. Coarse pass returns `top_k * RAG_RESCORE_OVERSAMPLE` candidates, then exact f32 rescore keeps `top_k`. Must be > 0. |
 | `RUST_LOG`                    | `rag_server_mcp=debug,info`                                                                             | `tracing` filter. Set to `info`, `debug`, `trace`, or a per-target filter.                                                                  |
 
 ### Path resolution
@@ -449,7 +448,7 @@ The query cache lives inside the MCP server process. From a fresh CLI invocation
 - **Linguistic precision:** Handles Swedish legal nuances and complex Rust traits without semantic drift.
 - **Zero leakage:** 100 % of data remains on local silicon.
 - **Hybrid search recall:** BM25 + vector search significantly improves recall for both exact keywords and semantic concepts.
-- **Opt-in rescore:** Collections that opt in via `--rescore` use a two-stage retrieval path — int8 coarse KNN produces a `top_k × RAG_RESCORE_OVERSAMPLE` shortlist, then exact f32 cosine rescores and keeps `top_k`. Measured 24× retrieval speedup and ~1/32 storage on the coarse copy, with recall ≈ 1.000 at `oversample ≥ 4`. Collections that don't opt in are unchanged from v2.5.1.
+- **Opt-in rescore:** Collections that opt in via `--rescore` use a two-stage retrieval path — int8 coarse KNN produces a `top_k × RAG_RESCORE_OVERSAMPLE` shortlist, then exact f32 cosine rescores and keeps `top_k`. The coarse copy is int8-quantised f32, roughly 1/32 the storage of the exact vectors. The fork's own benchmarks report ~24× retrieval speedup and recall ≈ 1.000 at `oversample ≥ 4`; those figures have not been independently verified at iGPU scale. Collections that don't opt in are unchanged from v2.5.1.
 
 ---
 
@@ -479,7 +478,7 @@ Override with `RAG_RESOURCES_DIR` to force a specific root.
 
 The server fails at startup with this message when `vec0` can't be located. The message includes the path the resolver settled on. Check in order:
 
-1. **File exists at that path?** Download it (see [Installation §1](#1-prerequisites)) into `resources/extensions/`.
+1. **File exists at that path?** Install it per [Installation §1a](#1a-install-the-sqlite-vec-extension) into `resources/extensions/`.
 2. **Stale env var?** `env | grep -i vec` — unset `SQLITE_VEC_PATH` / `RAG_VEC0_EXTENSION_PATH` if they point at an old location. A standard source checkout needs **no env var at all**.
 3. **Unusual layout?** Set `RAG_RESOURCES_DIR` to the directory containing `tokenizer.json` and `extensions/`.
 
@@ -500,7 +499,7 @@ You set `RAG_CHUNK_OVERLAP` >= `RAG_CHUNK_SIZE`. Lower `RAG_CHUNK_OVERLAP`.
 
 ### `<VAR> must be > 0`
 
-Hard fail by design. `RAG_CHUNK_SIZE`, `RAG_BATCH_SIZE`, `RAG_TIMEOUT_SECS`, `RAG_EXPAND_TIMEOUT_SECS`, `RAG_MAX_CONCURRENT_REQUESTS`, and `RAG_RERANK_MIN_CANDIDATES` all bail at startup with a clear message if set to 0.
+Hard fail by design. `RAG_CHUNK_SIZE`, `RAG_BATCH_SIZE`, `RAG_TIMEOUT_SECS`, `RAG_EXPAND_TIMEOUT_SECS`, `RAG_MAX_CONCURRENT_REQUESTS`, `RAG_RERANK_MIN_CANDIDATES`, and `RAG_RESCORE_OVERSAMPLE` all bail at startup with a clear message if set to 0.
 
 ### `no such function: vec_quantize_int8`
 
@@ -526,11 +525,11 @@ The project is continuously built, tested, and published via GitHub Actions.
 
 | Stage            | Description                                                                                                                                            |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Preflight**    | Verifies base images and `vec0.so` download URLs (since v2.6.0: the PhotoStructure npm tarball). Fails fast before the ~15 min build.                                                                |
+| **Preflight**    | Verifies base images and `vec0.so` download URLs (since v2.6.0: the PhotoStructure npm tarball). Fails fast before the ~15 min build.                  |
 | **Lint**         | `cargo fmt --all --check` and `cargo clippy --all-targets -- -W clippy::pedantic -A clippy::module_name_repetitions -D warnings`. Warnings are errors. |
-| **Build & Push** | Multi-stage `Containerfile` based on **Debian Trixie**. Builds multi-arch Rust binary and pushes to GHCR.                                             |
-| **Smoke Tests**  | Pulls `sha-<commit>` tag and asserts **output**, not just exit code.                                                                                  |
-| **Cleanup**      | Weekly. Keeps the 10 most recent tagged images, protects `latest` and `vX.Y.Z`.                                                                       |
+| **Build & Push** | Multi-stage `Containerfile` based on **Debian Trixie**. Builds multi-arch Rust binary and pushes to GHCR.                                              |
+| **Smoke Tests**  | Pulls `sha-<commit>` tag and asserts **output**, not just exit code.                                                                                   |
+| **Cleanup**      | Weekly. Keeps the 10 most recent tagged images, protects `latest` and `vX.Y.Z`.                                                                        |
 
 ### Multi-architecture support
 
@@ -545,7 +544,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.5.1`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.6.0`).                    |
 
 ### How to use the container
 
@@ -554,7 +553,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.5.1
+docker pull ghcr.io/bengtfrost/rag-server:v2.6.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
