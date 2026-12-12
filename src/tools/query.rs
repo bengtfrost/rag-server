@@ -161,13 +161,19 @@ async fn run_search(
                 cfg.rerank_candidates * 2,
                 args.vector_weight,
                 args.bm25_weight,
+                cfg.rescore_oversample,
             )?
             .into_iter()
             .map(|(id, _, _)| id)
             .collect()
     } else {
         db_guard
-            .search(&args.collection, query_emb.to_vec(), cfg.rerank_candidates)?
+            .search(
+                &args.collection,
+                query_emb.to_vec(),
+                cfg.rerank_candidates,
+                cfg.rescore_oversample,
+            )?
             .into_iter()
             .map(|(id, _, _)| id)
             .collect()

@@ -43,9 +43,10 @@ use tracing_subscriber::{EnvFilter, fmt};
 use crate::config::Config;
 use crate::db::Db;
 use crate::tools::{
-    CreateCollectionArgs, DeleteCollectionArgs, DeleteDocumentsArgs, IngestDirectoryArgs,
-    IngestFileArgs, QueryArgs, call_tool, create_collection, delete_collection, delete_documents,
-    ingest_directory, ingest_file, list_collections, list_tools, query,
+    CreateCollectionArgs, DeleteCollectionArgs, DeleteDocumentsArgs, EnableRescoreArgs,
+    IngestDirectoryArgs, IngestFileArgs, QueryArgs, call_tool, create_collection,
+    delete_collection, delete_documents, enable_rescore, ingest_directory, ingest_file,
+    list_collections, list_tools, query,
 };
 
 #[derive(Parser)]
@@ -73,6 +74,8 @@ enum Commands {
     DeleteDocuments(DeleteDocumentsArgs),
     #[command(about = "Delete an entire collection")]
     DeleteCollection(DeleteCollectionArgs),
+    #[command(about = "Enable int8 rescore for an existing collection (v2.6.0+)")]
+    EnableRescore(EnableRescoreArgs),
     #[command(about = "Clear cache")]
     ClearCache,
 }
@@ -323,6 +326,10 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
         }
         Commands::DeleteCollection(args) => {
             let result = delete_collection::delete_collection(&db, args).await?;
+            println!("{result}");
+        }
+        Commands::EnableRescore(args) => {
+            let result = enable_rescore::enable_rescore(&db, args).await?;
             println!("{result}");
         }
         Commands::ClearCache => {

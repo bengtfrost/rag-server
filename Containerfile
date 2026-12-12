@@ -86,23 +86,31 @@ RUN cargo clean --release -p rag-server-mcp \
 # -----------------------------------------------------------------------------
 # Download sqlite-vec loadable extension for the target architecture
 # -----------------------------------------------------------------------------
-# TARGETARCH is injected by BuildKit (amd64 / arm64) and maps to the release
-# asset names x86_64 / aarch64. The archive layout isn't guaranteed —
-# `find` locates vec0.so wherever it landed.
+# Since v2.6.0 the extension comes from the photostructure/sqlite-vec fork
+# (v2.1.1), not upstream asg017. The fork publishes a single npm tarball
+# containing every platform's vec0.so under package/dist/<platform>/.
+#
+# TARGETARCH is injected by BuildKit (amd64 / arm64) and maps to the fork's
+# platform subdirectory names (linux-x64 / linux-arm64). Runtime base is
+# Debian Trixie (glibc), so the non-musl variants are correct.
+#
+# Keep SQLITE_VEC_VERSION in sync with the CI preflight step in
+# .github/workflows/ci-cd.yml.
+ARG SQLITE_VEC_VERSION=2.1.1
 ARG TARGETARCH
 RUN set -eux; \
     case "${TARGETARCH}" in \
-        amd64) vec_arch="x86_64"  ;; \
-        arm64) vec_arch="aarch64" ;; \
+        amd64) vec_subdir="linux-x64"   ;; \
+        arm64) vec_subdir="linux-arm64" ;; \
         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL -o /tmp/vec0.tar.gz \
-        "https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-linux-${vec_arch}.tar.gz"; \
     mkdir -p /tmp/vec0 /out/resources/extensions; \
-    tar -xzf /tmp/vec0.tar.gz -C /tmp/vec0; \
-    find /tmp/vec0 -name vec0.so -exec cp {} /out/resources/extensions/vec0.so \;; \
+    curl -fsSL -o /tmp/sqlite-vec.tgz \
+        "https://registry.npmjs.org/@photostructure/sqlite-vec/-/sqlite-vec-${SQLITE_VEC_VERSION}.tgz"; \
+    tar -xzf /tmp/sqlite-vec.tgz -C /tmp/vec0; \
+    cp "/tmp/vec0/package/dist/${vec_subdir}/vec0.so" /out/resources/extensions/vec0.so; \
     test -f /out/resources/extensions/vec0.so; \
-    rm -rf /tmp/vec0 /tmp/vec0.tar.gz; \
+    rm -rf /tmp/vec0 /tmp/sqlite-vec.tgz; \
     cp /usr/local/bin/rag-server-mcp /out/rag-server-mcp
 
 # =============================================================================

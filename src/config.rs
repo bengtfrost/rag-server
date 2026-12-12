@@ -65,6 +65,12 @@ pub struct Config {
     /// is 10 s. New in v2.4.7.
     pub embed_max_retries: u32,
 
+    /// Shortlist multiplier for per-collection int8 rescore (v2.6.0+).
+    /// Only used when the target collection has `rescore_enabled = 1`.
+    /// Coarse pass returns `k * rescore_oversample` candidates, then the
+    /// exact f32 pass re-ranks and keeps `k`. Default 8.
+    pub rescore_oversample: usize,
+
     /// Bearer token sent to `expand_url`. `None` = no `Authorization`
     /// header.
     pub expand_auth_token: Option<String>,
@@ -108,6 +114,7 @@ impl Config {
             max_concurrent_requests: env_parse_opt("RAG_MAX_CONCURRENT_REQUESTS"),
             rerank_min_candidates: env_parse_opt("RAG_RERANK_MIN_CANDIDATES"),
             embed_max_retries: env_parse("RAG_EMBED_MAX_RETRIES", 3),
+            rescore_oversample: env_parse("RAG_RESCORE_OVERSAMPLE", 8),
             expand_auth_token: env_nonempty("RAG_EXPAND_AUTH_TOKEN"),
         };
 
@@ -154,6 +161,11 @@ impl Config {
         }
         if matches!(self.rerank_min_candidates, Some(0)) {
             bail!("RAG_RERANK_MIN_CANDIDATES must be > 0 when set (got 0)");
+        }
+        // 0 would make the coarse pass return 0 candidates (`k * 0`), so
+        // every rescored query would come back empty. Hard-fail at startup.
+        if self.rescore_oversample == 0 {
+            bail!("RAG_RESCORE_OVERSAMPLE must be > 0 (got 0)");
         }
 
         // Valid but usually a mistake; the chunker still works, it just

@@ -10,6 +10,7 @@ pub mod add_documents;
 pub mod create_collection;
 pub mod delete_collection;
 pub mod delete_documents;
+pub mod enable_rescore;
 pub mod ingest_directory;
 pub mod ingest_file;
 pub mod list_collections;
@@ -18,6 +19,7 @@ pub mod query;
 pub use create_collection::CreateCollectionArgs;
 pub use delete_collection::DeleteCollectionArgs;
 pub use delete_documents::DeleteDocumentsArgs;
+pub use enable_rescore::EnableRescoreArgs;
 pub use ingest_directory::IngestDirectoryArgs;
 pub use ingest_file::IngestFileArgs;
 pub use query::QueryArgs;
@@ -29,8 +31,20 @@ pub fn list_tools() -> Vec<serde_json::Value> {
             "Create a new RAG collection",
             json!({
                 "type": "object",
-                "properties": { "name": {"type": "string"} },
+                "properties": {
+                    "name": {"type": "string"},
+                    "rescore": {"type": "boolean", "default": false}
+                },
                 "required": ["name"]
+            }),
+        ),
+        tool_descriptor(
+            "enable_rescore",
+            "Enable int8 rescore for an existing collection (v2.6.0+). Builds a coarse int8 index; subsequent queries on the collection use two-stage coarse+exact retrieval. Idempotent.",
+            json!({
+                "type": "object",
+                "properties": { "collection": {"type": "string"} },
+                "required": ["collection"]
             }),
         ),
         tool_descriptor(
@@ -154,6 +168,13 @@ pub async fn call_tool(
                 .map_err(|e| anyhow::anyhow!(
                     "Invalid arguments for 'create_collection'. Expected {{ name: string }}. Error: {e}"))?;
             create_collection::create_collection(db, args).await
+        }
+        "enable_rescore" => {
+            let args: enable_rescore::EnableRescoreArgs =
+                serde_json::from_value(args).map_err(|e| {
+                    anyhow::anyhow!("Invalid arguments for 'enable_rescore'. Error: {e}")
+                })?;
+            enable_rescore::enable_rescore(db, args).await
         }
         "ingest_file" => {
             let args: ingest_file::IngestFileArgs = serde_json::from_value(args)

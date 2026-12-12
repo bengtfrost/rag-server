@@ -8,13 +8,27 @@ use tokio::sync::Mutex;
 pub struct CreateCollectionArgs {
     #[arg(short, long)]
     pub name: String,
+    /// Opt this collection into int8 rescore from the start (v2.6.0+).
+    /// Builds the coarse int8 index immediately. Without this flag the
+    /// collection uses brute-force retrieval, unchanged from v2.5.1.
+    #[arg(long)]
+    #[serde(default)]
+    pub rescore: bool,
 }
 
 pub async fn create_collection(
     db: &Arc<Mutex<Db>>,
     args: CreateCollectionArgs,
 ) -> anyhow::Result<String> {
-    let db = db.lock().await;
-    db.insert_collection(&args.name)?;
-    Ok(format!("Collection '{}' is now ready.", args.name))
+    let mut db_guard = db.lock().await;
+    db_guard.insert_collection(&args.name)?;
+    if args.rescore {
+        db_guard.enable_rescore(&args.name)?;
+        Ok(format!(
+            "Collection '{}' is now ready (rescore enabled).",
+            args.name
+        ))
+    } else {
+        Ok(format!("Collection '{}' is now ready.", args.name))
+    }
 }

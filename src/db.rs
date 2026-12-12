@@ -39,9 +39,24 @@ impl Db {
         }
 
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS collections (name TEXT PRIMARY KEY)",
+            "CREATE TABLE IF NOT EXISTS collections (
+                name TEXT PRIMARY KEY,
+                rescore_enabled INTEGER DEFAULT 0
+            )",
             [],
         )?;
+
+        // v2.6.0 migration: DBs created before 2.6 have `collections` without
+        // the rescore_enabled column. `CREATE TABLE IF NOT EXISTS` above is a
+        // no-op on those, so the column must be added explicitly. The PRAGMA
+        // guard makes this a no-op on an already-migrated DB.
+        if !column_exists(&conn, "collections", "rescore_enabled")? {
+            conn.execute(
+                "ALTER TABLE collections ADD COLUMN rescore_enabled INTEGER DEFAULT 0",
+                [],
+            )?;
+        }
+
         conn.execute(
             "CREATE TABLE IF NOT EXISTS docs (
                 id TEXT PRIMARY KEY,
@@ -62,6 +77,20 @@ impl Db {
                 id TEXT PRIMARY KEY,
                 collection TEXT,
                 embedding FLOAT[1024]
+            )",
+            [],
+        )?;
+
+        // v2.6.0: coarse int8 index for opt-in rescore. Created for every DB
+        // regardless of whether any collection has opted in — it's schema-only
+        // (no rows until a rescored collection writes them), and having it
+        // always present lets delete/insert paths run without a
+        // table-existence guard.
+        conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS vectors_coarse USING vec0(
+                id TEXT PRIMARY KEY,
+                collection TEXT,
+                embedding INT8[1024]
             )",
             [],
         )?;
@@ -139,10 +168,73 @@ impl Db {
         Ok((doc_count, chunk_count))
     }
 
+    /// True if `collection` has opted into int8 rescore (v2.6.0+).
+    /// Unknown collections return `false` — the flag is only ever set on
+    /// rows that exist, and query paths must not error merely because a
+    /// stale collection name was passed in.
+    pub fn is_rescore_enabled(&self, collection: &str) -> Result<bool> {
+        Self::query_rescore_enabled(&self.conn, collection)
+    }
+
+    fn query_rescore_enabled(conn: &Connection, collection: &str) -> Result<bool> {
+        match conn.query_row(
+            "SELECT COALESCE(rescore_enabled, 0) FROM collections WHERE name = ?",
+            [collection],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(v) => Ok(v != 0),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Opt `collection` into int8 rescore and (re)build its coarse index.
+    ///
+    /// Idempotent: safe to re-run. Rebuilds from the f32 `vectors` table
+    /// every time (DELETE + INSERT…SELECT inside one transaction), so a
+    /// partially-populated `vectors_coarse` — e.g. from a crash mid-backfill
+    /// — heals on the next call.
+    ///
+    /// Backfill shape: one `INSERT … SELECT` that quantizes each stored f32
+    /// embedding via `vec_quantize_int8`. If a future vec0 build rejects
+    /// `INSERT … SELECT` into a virtual table, replace the final `execute`
+    /// with a Rust loop: `SELECT id, embedding FROM vectors WHERE collection = ?`
+    /// then per-row `INSERT … VALUES (?1, ?2, vec_quantize_int8(?3))`.
+    pub fn enable_rescore(&mut self, collection: &str) -> Result<()> {
+        if !self.collection_exists(collection)? {
+            anyhow::bail!("Collection '{collection}' does not exist");
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE collections SET rescore_enabled = 1 WHERE name = ?",
+            [collection],
+        )?;
+        tx.execute(
+            "DELETE FROM vectors_coarse WHERE collection = ?",
+            [collection],
+        )?;
+        // See search_with_rescore: 'unit' quantization clamps to [-1, 1]
+        // and our embeddings are unnormalized, so normalize before
+        // quantizing. Must match the MATCH-side expression in
+        // search_with_rescore exactly, or the coarse shortlist and the
+        // live query will live in different vector spaces.
+        tx.execute(
+            "INSERT INTO vectors_coarse (id, collection, embedding)
+             SELECT id, collection,
+                    vec_quantize_int8(vec_normalize(embedding), 'unit')
+             FROM vectors WHERE collection = ?",
+            [collection],
+        )?;
+        tx.commit()?;
+        QUERY_CACHE.clear();
+        Ok(())
+    }
+
     pub fn delete_collection(&self, name: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM docs WHERE collection = ?", [name])?;
         tx.execute("DELETE FROM vectors WHERE collection = ?", [name])?;
+        tx.execute("DELETE FROM vectors_coarse WHERE collection = ?", [name])?;
         tx.execute("DELETE FROM collections WHERE name = ?", [name])?;
         tx.commit()?;
         QUERY_CACHE.clear();
@@ -153,6 +245,7 @@ impl Db {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM docs WHERE collection = ?", [name])?;
         tx.execute("DELETE FROM vectors WHERE collection = ?", [name])?;
+        tx.execute("DELETE FROM vectors_coarse WHERE collection = ?", [name])?;
         tx.commit()?;
         QUERY_CACHE.clear();
         Ok(())
@@ -235,7 +328,8 @@ impl Db {
         embs: &[Vec<f32>],
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        Self::insert_chunks_inner(&tx, coll, parent_id, chunks, embs)?;
+        let rescore = Self::query_rescore_enabled(&tx, coll)?;
+        Self::insert_chunks_inner(&tx, coll, parent_id, chunks, embs, rescore)?;
         tx.commit()?;
         QUERY_CACHE.clear();
         Ok(())
@@ -247,8 +341,9 @@ impl Db {
         data: &[(String, Vec<String>, Vec<Vec<f32>>)],
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let rescore = Self::query_rescore_enabled(&tx, collection)?;
         for (doc_id, chunks, embs) in data {
-            Self::insert_chunks_inner(&tx, collection, doc_id, chunks, embs)?;
+            Self::insert_chunks_inner(&tx, collection, doc_id, chunks, embs, rescore)?;
         }
         tx.commit()?;
         QUERY_CACHE.clear();
@@ -256,11 +351,12 @@ impl Db {
     }
 
     fn insert_chunks_inner(
-        conn: &rusqlite::Connection,
+        conn: &Connection,
         collection: &str,
         parent_id: &str,
         chunks: &[String],
         embs: &[Vec<f32>],
+        rescore_enabled: bool,
     ) -> Result<()> {
         if chunks.len() != embs.len() {
             anyhow::bail!(
@@ -271,7 +367,9 @@ impl Db {
         }
 
         // Delete *all* existing chunks for this parent first so re-indexing with a
-        // smaller chunk count cannot leave orphans behind.
+        // smaller chunk count cannot leave orphans behind. The same helper also
+        // wipes matching rows from `vectors_coarse`, keeping the two tables in
+        // lockstep regardless of this collection's rescore flag.
         delete_doc_chunks(conn, collection, parent_id)?;
 
         for (i, (text, emb)) in chunks.iter().zip(embs.iter()).enumerate() {
@@ -286,6 +384,15 @@ impl Db {
                 "INSERT INTO vectors (id, collection, embedding) VALUES (?1, ?2, ?3)",
                 params![chunk_id, collection, emb_json],
             )?;
+            if rescore_enabled {
+                // Same normalize-then-quantize as enable_rescore's backfill
+                // and search_with_rescore's MATCH. All three must agree.
+                conn.execute(
+                    "INSERT INTO vectors_coarse (id, collection, embedding) \
+                     VALUES (?1, ?2, vec_quantize_int8(vec_normalize(?3), 'unit'))",
+                    params![chunk_id, collection, emb_json],
+                )?;
+            }
         }
         Ok(())
     }
@@ -297,14 +404,33 @@ impl Db {
         let placeholders = chunk_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let query = format!("SELECT id, text, parent_id FROM docs WHERE id IN ({placeholders})");
         let mut stmt = self.conn.prepare_cached(&query)?;
+        // Explicit `get::<_, String>` pins the tuple element types. Without
+        // the annotation, recent rustc infers `!` for unconstrained `Row::get`
+        // returns before it unifies with `by_id`'s `HashMap<String, (String,
+        // String, String)>`, then rejects `!: FromSql`. (Rust #156047 is the
+        // tracking issue; `method_call_on_diverging_inference_var` is the new
+        // lint that surfaces this.) Pre-existing callers that collect
+        // `query_map` output into a typed `Vec` never hit this — the HashMap
+        // path is what exposes it.
         let rows = stmt.query_map(rusqlite::params_from_iter(chunk_ids.iter()), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
-        let mut result = Vec::new();
+        // SQLite's `WHERE id IN (...)` returns rows in index/key order, not
+        // in the order the IDs appear in the argument list. Every caller
+        // expects the returned Vec to preserve chunk_ids order — without
+        // this reorder, `query` on a small collection (where reranking is
+        // skipped) renders results in doc-id order, which looks unrelated
+        // to similarity. Pre-existing bug, not new in 2.6.0.
+        let mut by_id: HashMap<String, (String, String, String)> = HashMap::new();
         for row in rows {
-            result.push(row?);
+            let row = row?;
+            by_id.insert(row.0.clone(), row);
         }
-        Ok(result)
+        Ok(chunk_ids.iter().filter_map(|id| by_id.remove(id)).collect())
     }
 
     // ===== SEARCH METHODS =====
@@ -313,25 +439,90 @@ impl Db {
     /// best-first. `distance` is sqlite-vec's distance value — lower is
     /// better (closer). Callers that only need IDs should ignore the
     /// distance column.
+    ///
+    /// Dispatches on the target collection's `rescore_enabled` flag:
+    /// - disabled → current brute-force KNN (byte-for-byte unchanged);
+    /// - enabled  → two-stage coarse int8 shortlist + exact f32 rescore.
+    ///
+    /// `oversample` is the shortlist multiplier for the rescored path and
+    /// is ignored when rescore is off.
     pub fn search(
         &self,
         coll: &str,
         emb: Vec<f32>,
         k: usize,
+        oversample: usize,
     ) -> Result<Vec<(String, String, f32)>> {
         let emb_json = serde_json::to_string(&emb)?;
+        if Self::query_rescore_enabled(&self.conn, coll)? {
+            self.search_with_rescore(coll, &emb_json, k, oversample)
+        } else {
+            self.search_brute_force(coll, &emb_json, k)
+        }
+    }
 
+    /// Pre-2.6 path — same SQL as v2.5.1. Used for every collection that
+    /// has not opted into rescore, so upgrade is a no-op for them.
+    fn search_brute_force(
+        &self,
+        coll: &str,
+        emb_json: &str,
+        k: usize,
+    ) -> Result<Vec<(String, String, f32)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT v.id, d.text, v.distance
              FROM vectors v
              JOIN docs d ON v.id = d.id
              WHERE v.collection = ?1 AND v.embedding MATCH ?2 AND k = ?3",
         )?;
-
         let rows = stmt.query_map(params![coll, emb_json, k as i64], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
+        let mut res = Vec::new();
+        for r in rows {
+            res.push(r?);
+        }
+        Ok(res)
+    }
 
+    /// Two-stage: int8 coarse KNN produces a shortlist (`k * oversample`),
+    /// then the exact f32 cosine re-ranks it and keeps `k`. Joins on `id`
+    /// (the semantic chunk key), not `rowid`: `vectors` and `vectors_coarse`
+    /// are independent vec0 tables with independent internal rowid
+    /// sequences that diverge as soon as a collection is inserted into one
+    /// but not the other.
+    fn search_with_rescore(
+        &self,
+        coll: &str,
+        emb_json: &str,
+        k: usize,
+        oversample: usize,
+    ) -> Result<Vec<(String, String, f32)>> {
+        let shortlist = k.saturating_mul(oversample.max(1));
+        // vec_normalize on both sides of the coarse MATCH is load-bearing:
+        // llama.cpp returns unnormalized BGE-M3 embeddings (L2 norm ≫ 1)
+        // and 'unit' quantization clamps to [-1, 1] before scaling, so
+        // without it the shortlist is garbage. It's a no-op on already-
+        // normalized input. The exact f32 rescore below is scale-invariant
+        // (cosine), so it does not need the same treatment.
+        let mut stmt = self.conn.prepare_cached(
+            "WITH coarse AS (
+                SELECT id FROM vectors_coarse
+                WHERE collection = ?1
+                  AND embedding MATCH vec_quantize_int8(vec_normalize(?2), 'unit')
+                  AND k = ?3
+             )
+             SELECT v.id, d.text,
+                    vec_distance_cosine(v.embedding, ?2) AS distance
+             FROM coarse c
+             JOIN vectors v ON c.id = v.id
+             JOIN docs d ON v.id = d.id
+             ORDER BY distance
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![coll, emb_json, shortlist as i64, k as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
         let mut res = Vec::new();
         for r in rows {
             res.push(r?);
@@ -372,6 +563,10 @@ impl Db {
     ///
     /// Returns `(chunk_id, text, distance)` ordered best-first, using the
     /// same "lower = better" convention as [`Db::search`].
+    ///
+    /// `oversample` is forwarded to the internal [`Db::search`] call so a
+    /// rescore-enabled collection uses two-stage retrieval here too.
+    #[allow(clippy::too_many_arguments)]
     pub fn hybrid_search(
         &self,
         coll: &str,
@@ -380,8 +575,9 @@ impl Db {
         k: usize,
         vector_weight: f64,
         bm25_weight: f64,
+        oversample: usize,
     ) -> Result<Vec<(String, String, f64)>> {
-        let vector_results = self.search(coll, emb, k * 2)?;
+        let vector_results = self.search(coll, emb, k * 2, oversample)?;
         let bm25_results = self.bm25_search(coll, query_text, k * 2)?;
 
         // Both raw streams are "extremes toward min = best":
@@ -435,6 +631,21 @@ impl Db {
             .map(|(id, text, _, dist)| (id, text, dist))
             .collect())
     }
+}
+
+/// True if `table` has a column named `column`. `table` and `column` are
+/// always hardcoded literals at the call site, so the `format!` here is
+/// injection-safe — this helper is deliberately not exposed to user input.
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Normalize a raw score stream to similarity ∈ [0, 1]: best → 1.0,
@@ -498,7 +709,10 @@ fn resolve_vec_extension() -> String {
 ///
 /// Uses exact chunk IDs derived from `docs.parent_id` rather than `LIKE 'doc%'`
 /// so a doc named `test` cannot accidentally delete a doc named `testing`.
-fn delete_doc_chunks(conn: &rusqlite::Connection, collection: &str, doc_id: &str) -> Result<()> {
+/// Also wipes matching rows from `vectors_coarse` so a re-index of a
+/// rescored collection does not leave stale coarse entries behind (a
+/// no-op for collections that never opted in — those rows don't exist).
+fn delete_doc_chunks(conn: &Connection, collection: &str, doc_id: &str) -> Result<()> {
     let old_ids: Vec<String> = {
         let mut stmt =
             conn.prepare("SELECT id FROM docs WHERE collection = ? AND parent_id = ?")?;
@@ -507,10 +721,16 @@ fn delete_doc_chunks(conn: &rusqlite::Connection, collection: &str, doc_id: &str
     };
     if !old_ids.is_empty() {
         let ph = old_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("DELETE FROM vectors WHERE id IN ({ph})");
         let param_refs: Vec<&dyn rusqlite::ToSql> =
             old_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        conn.execute(&sql, rusqlite::params_from_iter(param_refs))?;
+        conn.execute(
+            &format!("DELETE FROM vectors WHERE id IN ({ph})"),
+            rusqlite::params_from_iter(param_refs.clone()),
+        )?;
+        conn.execute(
+            &format!("DELETE FROM vectors_coarse WHERE id IN ({ph})"),
+            rusqlite::params_from_iter(param_refs),
+        )?;
     }
     conn.execute(
         "DELETE FROM docs WHERE collection = ? AND parent_id = ?",

@@ -34,16 +34,23 @@ jobs:
         run: |
           docker pull debian:trixie-slim >/dev/null
           echo "✓ debian:trixie-slim available"
-      - name: Verify vec0.so download URLs
+      - name: Verify sqlite-vec tarball contains both arch binaries
         run: |
-          for arch in x86_64 aarch64; do
-            url="https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-linux-${arch}.tar.gz"
-            if ! curl -fsSL --max-time 60 -o /dev/null "$url"; then
-              echo "::error::Download failed: $url"
+          version="2.1.1"   # keep in sync with ARG SQLITE_VEC_VERSION in Containerfile
+          url="https://registry.npmjs.org/@photostructure/sqlite-vec/-/sqlite-vec-${version}.tgz"
+          if ! curl -fsSL --max-time 60 -o /tmp/sqlite-vec.tgz "$url"; then
+            echo "::error::Download failed: $url"
+            exit 1
+          fi
+          for subdir in linux-x64 linux-arm64; do
+            if ! tar -tzf /tmp/sqlite-vec.tgz \
+                 | grep -qxF "package/dist/${subdir}/vec0.so"; then
+              echo "::error::package/dist/${subdir}/vec0.so missing from tarball"
               exit 1
             fi
-            echo "✓ ${arch} tarball reachable"
+            echo "✓ package/dist/${subdir}/vec0.so present"
           done
+          rm -f /tmp/sqlite-vec.tgz
       - name: Verify libssl3t64 exists in trixie
         run: |
           docker run --rm debian:trixie-slim sh -c '
@@ -288,6 +295,25 @@ jobs:
             echo "::error::vec0 extension not found in image"
             exit 1
           fi
+
+      - name: Verify vec0.so is the fork (2-arg vec_quantize_int8)
+        run: |
+          # Copy the .so out of the published image
+          cid=$(docker create "${IMAGE}:sha-${{ github.sha }}")
+          docker cp "${cid}:/usr/local/share/rag-server/resources/extensions/vec0.so" /tmp/vec0.so
+          docker rm "${cid}" >/dev/null
+
+          # Assert the fork's signature works — 0.1.9 rejects the 'unit' arg
+          out=$(sqlite3 :memory: \
+            ".load /tmp/vec0.so sqlite3_vec_init" \
+            "SELECT hex(vec_quantize_int8('[1.0, 0.5, -0.5]', 'unit'));")
+          echo "quantize result: $out"
+          if [ "$out" != "7E3FC0" ]; then
+            echo "::error::Bundled vec0.so is not the PhotoStructure fork"
+            echo "::error::Expected 7E3FC0 from vec_quantize_int8(x,'unit'); got: $out"
+            exit 1
+          fi
+          echo "✓ fork's vec_quantize_int8(x, 'unit') present in shipped image"
 
       - name: Verify :latest points at the sha image
         run: |

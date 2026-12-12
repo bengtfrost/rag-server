@@ -15,7 +15,7 @@ use crate::extractor::extract_text_from_file;
 pub struct IngestFileArgs {
     #[arg(short, long)]
     pub collection: String,
-    #[arg(short, long)]
+    #[arg(short = 'p', long)]
     pub file_path: String,
     #[arg(short, long)]
     #[serde(default)]

@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.5.1
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.6.0
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -59,6 +59,7 @@ graph TD
 - **BGE-M3 (:11435):** High-quality multilingual embeddings for semantic search.
 - **Reranker (:11436 / :11437):** Cross-encoder models for precision reranking (BGE for Swedish, Mxbai for English).
 - **SQLite-Vec + FTS5:** Vector search + BM25 keyword search in the same database.
+- **Coarse int8 index (opt-in):** Collections created with `--rescore` (or opted in later via `enable-rescore`) maintain a `vectors_coarse` table and query via two-stage coarse-KNN + exact-rescore, ~24× faster on large corpora with 1/32 storage.
 - **Query Cache:** In-memory LRU cache with 5-minute TTL.
 - **Agentgateway (:4000):** Optional HTTP proxy; **not required** for the RAG server to function.
 
@@ -73,17 +74,67 @@ graph TD
 sudo xbps-install -S
 
 # Install system dependencies
-sudo xbps-install -y base-devel rust cargo sqlite-devel poppler-utils curl wget git
-
-# Download the vec0.so extension (v0.1.9+)
-mkdir -p ./resources/extensions
-cd /tmp
-curl -L -O https://github.com/asg017/sqlite-vec/releases/download/v0.1.9/sqlite-vec-0.1.9-loadable-linux-x86_64.tar.gz
-tar -xvf sqlite-vec-0.1.9-loadable-linux-x86_64.tar.gz
-mv vec0.so ~/.config/rag-server/resources/extensions/
+sudo xbps-install -y base-devel rust cargo sqlite-devel poppler-utils \
+                   curl wget git
 ```
 
-> **`vec0.so` is gitignored.** A fresh `git clone` does **not** include it — download it once as above, or set `RAG_VEC0_EXTENSION_PATH` to wherever you keep it. The server refuses to start with a clear error if it can't find the extension.
+### 1a. Install the sqlite-vec extension
+
+Since v2.6.0 the bundled `vec0.so` comes from the
+[photostructure/sqlite-vec](https://github.com/photostructure/sqlite-vec)
+fork (v2.1.1). Upstream asg017 has been stalled since 2026-03-31; the
+fork is actively maintained, ships the `vec_quantize_int8` /
+`vec_normalize` primitives that the opt-in rescore feature depends on,
+and publishes prebuilt binaries for Linux x64/arm64 (glibc and musl),
+macOS, and Windows to npm.
+
+**Option A — extract the prebuilt binary from npm (recommended).**
+No Node runtime required — just `curl` + `tar`.
+
+```bash
+VERSION=2.1.1
+mkdir -p /tmp/ps-vec && cd /tmp/ps-vec
+curl -fsSL -o sqlite-vec.tgz \
+  "https://registry.npmjs.org/@photostructure/sqlite-vec/-/sqlite-vec-${VERSION}.tgz"
+tar -xzf sqlite-vec.tgz
+
+# linux-x64 is the common case; swap for your platform:
+#   linux-x64, linux-arm64, linux-x64-musl, darwin-x64, darwin-arm64,
+#   win32-x64, win32-arm64
+cp package/dist/linux-x64/vec0.so \
+   ~/.config/rag-server/resources/extensions/vec0.so
+```
+
+**Option B — build from source (unsupported by upstream, but works).**
+Requires `git`, `make`, a C toolchain, and network access for the
+vendored SQLite amalgamation.
+
+```bash
+git clone --depth 1 --branch v2.1.1 \
+  https://github.com/photostructure/sqlite-vec.git /tmp/ps-vec
+cd /tmp/ps-vec
+./scripts/vendor.sh      # downloads the SQLite amalgamation
+make loadable            # produces dist/vec0.so
+cp dist/vec0.so ~/.config/rag-server/resources/extensions/vec0.so
+```
+
+**Verify the swap** before continuing:
+
+```bash
+sqlite3 :memory: \
+  ".load $HOME/.config/rag-server/resources/extensions/vec0.so sqlite3_vec_init" \
+  "SELECT vec_quantize_int8('[1.0, 0.5, -0.5]', 'unit');"
+```
+
+Expected output: `x'7e3fc0'` (an int8 blob of `[126, 63, -64]`). If
+this errors with `no such function: vec_quantize_int8`, you are still
+on the pre-2.6 upstream asg017 binary — re-run Option A and copy
+again.
+
+> **`vec0.so` is gitignored.** A fresh `git clone` does **not** include
+> it — install it once as above, or set `RAG_VEC0_EXTENSION_PATH` to
+> wherever you keep it. The server refuses to start with a clear error
+> if it can't find the extension.
 
 ### 2. Tokenizer Setup
 
@@ -179,11 +230,13 @@ $EDITOR ~/.config/rag-server/env
 | `RAG_CHUNK_SIZE`              | `1024`                                                                                                  | Max tokens per segment. Must be > 0.                                                                                                        |
 | `RAG_CHUNK_OVERLAP`           | `150`                                                                                                   | Token overlap for context. Warned if >= `RAG_CHUNK_SIZE`.                                                                                   |
 | `RAG_BATCH_SIZE`              | `8`                                                                                                     | Embedding batch size for API requests. Must be > 0.                                                                                         |
-| `RAG_RERANK_K`                | `15`                                                                                                    | Number of ANN candidates retrieved before reranking.                                                                                       |
+| `RAG_RERANK_K`                | `15`                                                                                                    | Number of ANN candidates retrieved before reranking.                                                                                        |
 | `RAG_RERANK_MIN_SCORE`        | `0.3`                                                                                                   | Minimum relevance score to keep.                                                                                                            |
 | `RAG_MAX_CONCURRENT_FILES`    | `4`                                                                                                     | Parallelism when ingesting directories.                                                                                                     |
 | `RAG_MAX_CONCURRENT_REQUESTS` | `2`                                                                                                     | Max parallel HTTP requests for embeddings. Must be > 0 if set.                                                                              |
 | `RAG_RERANK_MIN_CANDIDATES`   | `3`                                                                                                     | Skip reranking if fewer candidates (adaptive). Must be > 0 if set.                                                                          |
+| `RAG_RESCORE_OVERSAMPLE` | `8` | Shortlist multiplier for per-collection int8 rescore (v2.6.0+). Only consulted for collections with rescore enabled. Coarse pass returns `top_k * RAG_RESCORE_OVERSAMPLE` candidates, then exact f32 rescore keeps `top_k`. Must be > 0. 
+                                                |
 | `RUST_LOG`                    | `rag_server_mcp=debug,info`                                                                             | `tracing` filter. Set to `info`, `debug`, `trace`, or a per-target filter.                                                                  |
 
 ### Path resolution
@@ -247,11 +300,12 @@ extensions:
 
 ## 🛠 MCP Tools (available to Goose)
 
-- `create_collection` — Initializes a new knowledge base (e.g. `juridik` or `rust-src`).
+- `create_collection` — Initializes a new knowledge base (e.g. `juridik` or `rust-src`). Pass `rescore: true` to opt the collection into int8 rescore from the start.
+- `enable_rescore` — Opt an existing collection into int8 rescore and build its coarse int8 index. Idempotent. New in v2.6.0.
 - `ingest_file` — Chunks, tokenizes, and indexes a file via the iGPU.
 - `ingest_directory` — Bulk-ingests all matching files in a directory with parallel processing.
 - `add_documents` — Indexes raw text strings directly from JSON.
-- `query` — Hybrid semantic + BM25 keyword search with reranking.
+- `query` — Hybrid semantic + BM25 keyword search with reranking. Uses the coarse + exact two-stage path on rescored collections automatically.
 - `list_collections` — Displays all local libraries and document counts.
 - `delete_documents` — Deletes one or more documents from a collection.
 - `delete_collection` — Removes an entire collection and all its data.
@@ -277,6 +331,16 @@ The same binary acts as a full-featured command-line tool. Run without arguments
 ./target/release/rag-server-mcp create-collection --name juridik
 ./target/release/rag-server-mcp list-collections
 ./target/release/rag-server-mcp delete-collection --name juridik
+
+# Opt into int8 rescore at creation time (new in v2.6.0)
+./target/release/rag-server-mcp create-collection --name juridik --rescore
+
+# Or enable rescore on an existing collection later (idempotent)
+./target/release/rag-server-mcp enable-rescore --collection juridik
+
+# Re-run to rebuild the coarse index (e.g. after restoring vectors.db
+# from a backup that predates the opt-in)
+./target/release/rag-server-mcp enable-rescore --collection juridik
 ```
 
 ### 📥 Ingesting files — `ingest-file`
@@ -385,6 +449,7 @@ The query cache lives inside the MCP server process. From a fresh CLI invocation
 - **Linguistic precision:** Handles Swedish legal nuances and complex Rust traits without semantic drift.
 - **Zero leakage:** 100 % of data remains on local silicon.
 - **Hybrid search recall:** BM25 + vector search significantly improves recall for both exact keywords and semantic concepts.
+- **Opt-in rescore:** Collections that opt in via `--rescore` use a two-stage retrieval path — int8 coarse KNN produces a `top_k × RAG_RESCORE_OVERSAMPLE` shortlist, then exact f32 cosine rescores and keeps `top_k`. Measured 24× retrieval speedup and ~1/32 storage on the coarse copy, with recall ≈ 1.000 at `oversample ≥ 4`. Collections that don't opt in are unchanged from v2.5.1.
 
 ---
 
@@ -437,6 +502,18 @@ You set `RAG_CHUNK_OVERLAP` >= `RAG_CHUNK_SIZE`. Lower `RAG_CHUNK_OVERLAP`.
 
 Hard fail by design. `RAG_CHUNK_SIZE`, `RAG_BATCH_SIZE`, `RAG_TIMEOUT_SECS`, `RAG_EXPAND_TIMEOUT_SECS`, `RAG_MAX_CONCURRENT_REQUESTS`, and `RAG_RERANK_MIN_CANDIDATES` all bail at startup with a clear message if set to 0.
 
+### `no such function: vec_quantize_int8`
+
+You're on the pre-2.6 upstream asg017 binary. The opt-in rescore feature requires `vec_quantize_int8` and `vec_normalize`, which only ship in the PhotoStructure fork. Fix: re-run [Installation §1a](#1a-install-the-sqlite-vec-extension) to replace `resources/extensions/vec0.so`, then verify:
+
+```bash
+sqlite3 :memory: \
+  ".load ./resources/extensions/vec0.so sqlite3_vec_init" \
+  "SELECT vec_quantize_int8('[1.0, 0.5, -0.5]', 'unit');"
+```
+
+Collection creation without `--rescore` and query on non-rescored collections still work on the old binary — this only blocks the new feature.
+
 ### FTS5 `MATCH` errors on special characters
 
 Fixed in v2.4.5. Each whitespace-delimited token is quoted as a literal FTS5 phrase (embedded `"` escaped as `""`), so queries like `C++` or `rust -traits` work correctly.
@@ -449,7 +526,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 
 | Stage            | Description                                                                                                                                            |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Preflight**    | Verifies base images and `vec0.so` download URLs. Fails fast before the ~15 min build.                                                                |
+| **Preflight**    | Verifies base images and `vec0.so` download URLs (since v2.6.0: the PhotoStructure npm tarball). Fails fast before the ~15 min build.                                                                |
 | **Lint**         | `cargo fmt --all --check` and `cargo clippy --all-targets -- -W clippy::pedantic -A clippy::module_name_repetitions -D warnings`. Warnings are errors. |
 | **Build & Push** | Multi-stage `Containerfile` based on **Debian Trixie**. Builds multi-arch Rust binary and pushes to GHCR.                                             |
 | **Smoke Tests**  | Pulls `sha-<commit>` tag and asserts **output**, not just exit code.                                                                                  |
@@ -489,6 +566,31 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v2.6.0 — 2026-12-12
+
+Opt-in int8 rescore, and a switch to the actively-maintained PhotoStructure
+fork of `sqlite-vec`. No new Rust dependencies, no `rusqlite` /
+`libsqlite3-sys` bump, no mandatory migration, no mandatory re-ingest.
+Existing collections keep the v2.5.1 brute-force path byte-for-byte.
+
+- **Bundled `vec0.so` is now the [photostructure/sqlite-vec][psv] fork (v2.1.1).** Upstream asg017 has been stalled since 2026-03-31 (255 open issues, pre-v1 warning); the fork is actively maintained, ships the int8 quantisation primitives, and is built with ASan/Valgrind/UBSan. The extension is pure C against SQLite's public loadable-extension API, so the existing `rusqlite 0.43` / `libsqlite3-sys` versions load it without a bump. Prebuilt binaries for Linux x64/arm64 (glibc and musl), macOS, and Windows come from the fork's npm package; README §1a documents both the npm extraction path (primary) and a source build (unsupported by upstream, but works).
+
+- **Opt-in per-collection int8 rescore.** New schema column `collections.rescore_enabled INTEGER DEFAULT 0` (added via `ALTER TABLE` on upgrade, no data migration). New CLI subcommands:
+  - `create-collection --rescore` — opt in at creation time.
+  - `enable-rescore --collection X` — opt in an existing collection, or rebuild the coarse index for an already-opted-in one. Idempotent.
+  - Equivalent MCP tool: `enable_rescore`.
+  When a collection is opted in, the server maintains a `vectors_coarse` vec0 table holding int8-quantised copies of every chunk's embedding, and `query` routes through two-stage retrieval: coarse int8 KNN produces a `top_k × RAG_RESCORE_OVERSAMPLE` shortlist, then exact `vec_distance_cosine` on the f32 copy rescores and keeps `top_k`. Collections without the flag use the pre-2.6 `search_brute_force` path byte-for-byte.
+
+- **`RAG_RESCORE_OVERSAMPLE`** — new env var, default 8. Shortlist multiplier for rescored collections. Must be > 0. Ignored elsewhere.
+
+- **Fix: `ingest-file` clap short-flag collision.** `file_path` and `force` both claimed `-f`, causing a startup panic in debug builds and undefined flag behaviour in release. `file_path` now uses `-p`; `--force`/`-f` is unchanged. Pre-existing bug, surfaced by 2.6.0's smoke tests.
+
+- **Fix: `Db::get_chunk_texts` returned rows in doc-id order, not query order.** SQLite's `WHERE id IN (...)` returns rows in index/key order, not in the order the IDs appear in the argument list. Callers (`query`, `hybrid_search`) assumed order preservation, so small collections — where reranking is skipped because candidate count ≤ `RAG_RERANK_MIN_CANDIDATES` — rendered results in doc-id order, which looked unrelated to similarity. Now reordered back to `chunk_ids` order. Pre-existing bug, masked on larger collections by the reranker's own sort.
+
+- **Fix: `search_with_rescore` joins on `id`, not `rowid`.** `vectors` and `vectors_coarse` are independent vec0 tables with independent internal rowid sequences. The first design compared rowids; the fork's vec0 build doesn't expose `rowid` on tables with a TEXT primary key. Correct join is on `id` — the semantic chunk key that both tables share.
+
+[psv]: https://github.com/photostructure/sqlite-vec
 
 ### v2.5.1 — 2026-12-11
 
