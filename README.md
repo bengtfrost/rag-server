@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.6.0
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.6.1
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -544,7 +544,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.6.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.6.1`).                    |
 
 ### How to use the container
 
@@ -553,7 +553,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.6.0
+docker pull ghcr.io/bengtfrost/rag-server:v2.6.1
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -565,6 +565,15 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v2.6.1 — 2026-12-12
+
+Republish of v2.6.0 under a fresh version number. No code changes.
+The v2.6.0 crate was published to crates.io before the final README
+and CI preflight fixes were committed, so this release supersedes it
+with the same feature set. The v2.6.0 version on crates.io is yanked;
+new installs should use v2.6.1. References to "since v2.6.0" in this
+document remain accurate — v2.6.0 and v2.6.1 ship identical code.
 
 ### v2.6.0 — 2026-12-12
 
