@@ -8,6 +8,16 @@ pub struct Db {
     conn: Connection,
 }
 
+/// Per-collection summary returned by [`Db::list_collections`].
+#[derive(Debug, Clone)]
+pub struct CollectionInfo {
+    pub name: String,
+    pub doc_count: i64,
+    pub chunk_count: i64,
+    pub rescore_enabled: bool,
+    pub chunk_size: Option<usize>,
+}
+
 impl Db {
     pub fn new(path: &str) -> Result<Self> {
         let conn = Connection::open_with_flags(
@@ -55,6 +65,16 @@ impl Db {
                 "ALTER TABLE collections ADD COLUMN rescore_enabled INTEGER DEFAULT 0",
                 [],
             )?;
+        }
+
+        // v2.7.0 migration: per-collection chunk-size tracking. Populated on
+        // first ingest into an empty collection; used to warn when a
+        // mid-project RAG_CHUNK_SIZE change would create a mixed-size
+        // collection. Existing collections start at NULL — they predate
+        // tracking and we can't retroactively know what size they were
+        // ingested at.
+        if !column_exists(&conn, "collections", "chunk_size")? {
+            conn.execute("ALTER TABLE collections ADD COLUMN chunk_size INTEGER", [])?;
         }
 
         conn.execute(
@@ -168,6 +188,61 @@ impl Db {
         Ok((doc_count, chunk_count))
     }
 
+    /// Returns the chunk size the collection was first ingested at, or
+    /// `None` if it's empty (never ingested) or predates v2.7.0's
+    /// tracking. Used to warn about mixed-size collections.
+    pub fn collection_chunk_size(&self, collection: &str) -> Result<Option<usize>> {
+        match self.conn.query_row(
+            "SELECT chunk_size FROM collections WHERE name = ?",
+            [collection],
+            |r| r.get::<_, Option<i64>>(0),
+        ) {
+            Ok(v) => Ok(v.map(|n| n as usize)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Record `chunk_size` for `collection`. Only writes when the column
+    /// is currently NULL — a mid-project `RAG_CHUNK_SIZE` change never
+    /// silently overwrites the historical value.
+    pub fn set_collection_chunk_size(&self, collection: &str, chunk_size: usize) -> Result<()> {
+        self.conn.execute(
+            "UPDATE collections SET chunk_size = ? WHERE name = ? AND chunk_size IS NULL",
+            params![chunk_size as i64, collection],
+        )?;
+        Ok(())
+    }
+
+    /// Called at the start of every ingest into `collection`. Records the
+    /// chunk size on first ingest; warns loudly when a subsequent ingest
+    /// uses a different size. Mixed-size chunks within one collection
+    /// degrade retrieval quality (embedding distribution shifts,
+    /// chunk-boundary context differs, reranker calibration is off
+    /// between short and long chunks) in ways that don't fail tests but
+    /// do hurt recall.
+    pub fn check_ingest_chunk_size(&self, collection: &str, chunk_size: usize) -> Result<()> {
+        match self.collection_chunk_size(collection)? {
+            Some(stored) if stored != chunk_size => {
+                tracing::warn!(
+                    collection,
+                    stored_chunk_size = stored,
+                    current_chunk_size = chunk_size,
+                    "Chunk size mismatch — collection was ingested at \
+                     {stored}t, now configured for {chunk_size}t. \
+                     Mixed-size chunks degrade retrieval quality. \
+                     Re-ingest with --force for consistency, or ignore \
+                     if intentional."
+                );
+            }
+            Some(_) => {}
+            None => {
+                self.set_collection_chunk_size(collection, chunk_size)?;
+            }
+        }
+        Ok(())
+    }
+
     /// True if `collection` has opted into int8 rescore (v2.6.0+).
     /// Unknown collections return `false` — the flag is only ever set on
     /// rows that exist, and query paths must not error merely because a
@@ -251,17 +326,27 @@ impl Db {
         Ok(())
     }
 
-    pub fn list_collections(&self) -> Result<Vec<(String, i64, i64)>> {
+    pub fn list_collections(&self) -> Result<Vec<CollectionInfo>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.name,
                     COUNT(DISTINCT d.parent_id) AS doc_count,
-                    COUNT(d.id) AS chunk_count
+                    COUNT(d.id) AS chunk_count,
+                    COALESCE(c.rescore_enabled, 0) AS rescore_enabled,
+                    c.chunk_size
              FROM collections c
              LEFT JOIN docs d ON c.name = d.collection
              GROUP BY c.name
              ORDER BY c.name",
         )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CollectionInfo {
+                name: row.get(0)?,
+                doc_count: row.get(1)?,
+                chunk_count: row.get(2)?,
+                rescore_enabled: row.get::<_, i64>(3)? != 0,
+                chunk_size: row.get::<_, Option<i64>>(4)?.map(|n| n as usize),
+            })
+        })?;
         let mut res = Vec::new();
         for r in rows {
             res.push(r?);
@@ -633,6 +718,16 @@ impl Db {
     }
 }
 
+#[cfg(test)]
+impl Db {
+    /// Test-only accessor for direct SQL verification. Production code
+    /// uses the public `Db` methods; this exists so unit tests can count
+    /// rows in virtual tables without duplicating query logic.
+    pub(crate) fn test_conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
 /// True if `table` has a column named `column`. `table` and `column` are
 /// always hardcoded literals at the call site, so the `format!` here is
 /// injection-safe — this helper is deliberately not exposed to user input.
@@ -766,5 +861,121 @@ mod tests {
     #[test]
     fn sanitise_whitespace_only_is_empty() {
         assert_eq!(sanitise_fts_query("   "), "");
+    }
+}
+#[cfg(test)]
+mod rescore_tests {
+    use super::*;
+
+    fn test_db() -> Db {
+        // ":memory:" loads the extension fine — resolve_vec_extension
+        // honours RAG_VEC0_EXTENSION_PATH / SQLITE_VEC_PATH / the
+        // resources/extensions path, independent of the DB location.
+        Db::new(":memory:").expect("test DB open — is vec0.so installed?")
+    }
+
+    fn insert_fake_chunks(db: &mut Db, coll: &str, parent: &str, n: usize) {
+        let chunks: Vec<String> = (0..n).map(|i| format!("chunk {i}")).collect();
+        // 1024-dim all-0.1 vectors — identical vectors give cosine
+        // distance ~0 between any pair, which is enough for structural
+        // tests (order, id, dispatch) that don't check semantics.
+        let embs: Vec<Vec<f32>> = (0..n).map(|_| vec![0.1f32; 1024]).collect();
+        db.insert_chunks(coll, parent, &chunks, &embs)
+            .expect("insert_chunks");
+    }
+
+    #[test]
+    fn get_chunk_texts_preserves_input_order() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+
+        let requested = vec![
+            "c:p_ch2".to_string(),
+            "c:p_ch0".to_string(),
+            "c:p_ch1".to_string(),
+        ];
+        let got = db.get_chunk_texts(&requested).unwrap();
+        let got_ids: Vec<&str> = got.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(got_ids, vec!["c:p_ch2", "c:p_ch0", "c:p_ch1"]);
+    }
+
+    #[test]
+    fn enable_rescore_is_idempotent() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+
+        db.enable_rescore("c").unwrap();
+        db.enable_rescore("c").unwrap(); // must not error or duplicate
+
+        assert!(db.is_rescore_enabled("c").unwrap());
+
+        let count: i64 = db
+            .test_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM vectors_coarse WHERE collection = 'c'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 3, "coarse table must have 3 rows, not 6");
+    }
+
+    #[test]
+    fn search_dispatches_brute_force_when_rescore_disabled() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+
+        assert!(!db.is_rescore_enabled("c").unwrap());
+
+        let query = vec![0.1f32; 1024];
+        let results = db.search("c", query, 3, 8).unwrap();
+
+        assert_eq!(results.len(), 3);
+        for (id, _, dist) in &results {
+            assert!(id.starts_with("c:p_ch"), "unexpected id: {id}");
+            assert!(dist.abs() < 1e-4, "expected ~0 distance, got {dist}");
+        }
+    }
+
+    #[test]
+    fn search_with_rescore_joins_on_id() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+        db.enable_rescore("c").unwrap();
+
+        assert!(db.is_rescore_enabled("c").unwrap());
+
+        let query = vec![0.1f32; 1024];
+        let results = db.search("c", query, 3, 8).unwrap();
+
+        // A broken id-join (e.g. rowid reintroduced) drops results here.
+        assert_eq!(results.len(), 3, "id-join must return all three chunks");
+        for (id, _, _) in &results {
+            assert!(id.starts_with("c:p_ch"), "unexpected id: {id}");
+        }
+    }
+
+    #[test]
+    fn chunk_size_tracked_on_first_ingest_only() {
+        let db = test_db();
+        db.insert_collection("c").unwrap();
+
+        db.check_ingest_chunk_size("c", 512).unwrap();
+        assert_eq!(db.collection_chunk_size("c").unwrap(), Some(512));
+
+        db.check_ingest_chunk_size("c", 512).unwrap();
+        assert_eq!(db.collection_chunk_size("c").unwrap(), Some(512));
+
+        // Mismatch — stored value must NOT be overwritten.
+        db.check_ingest_chunk_size("c", 1024).unwrap();
+        assert_eq!(
+            db.collection_chunk_size("c").unwrap(),
+            Some(512),
+            "chunk_size must not be overwritten by later mismatched ingests"
+        );
     }
 }

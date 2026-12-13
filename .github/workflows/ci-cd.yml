@@ -74,12 +74,23 @@ jobs:
           toolchain: "1.100.0"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install vec0.so for tests
+        run: |
+          version="2.1.1"
+          mkdir -p resources/extensions
+          curl -fsSL -o /tmp/sqlite-vec.tgz \
+            "https://registry.npmjs.org/@photostructure/sqlite-vec/-/sqlite-vec-${version}.tgz"
+          tar -xzf /tmp/sqlite-vec.tgz -C /tmp
+          cp /tmp/package/dist/linux-x64/vec0.so resources/extensions/
+          rm -rf /tmp/package /tmp/sqlite-vec.tgz
       - name: cargo fmt --check
         run: cargo fmt --all --check
       - name: cargo clippy
         run: |
           cargo clippy --all-targets --locked -- \
             -W clippy::pedantic -A clippy::module_name_repetitions -D warnings
+      - name: cargo test
+        run: cargo test --locked --all-targets 
 
   build:
     needs: lint
@@ -296,7 +307,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify vec0.so is the fork (2-arg vec_quantize_int8)
+      - name: Verify vec0.so is the fork (vec_quantize_int8 + vec_normalize)
         run: |
           # Copy the .so out of the published image
           cid=$(docker create "${IMAGE}:sha-${{ github.sha }}")
@@ -314,6 +325,21 @@ jobs:
             exit 1
           fi
           echo "✓ fork's vec_quantize_int8(x, 'unit') present in shipped image"
+
+          # vec_normalize is exercised by both the enable_rescore backfill
+          # and the search_with_rescore MATCH clause. A fork build that
+          # dropped it would silently break rescore while leaving
+          # search_brute_force working — this assertion closes that gap.
+          norm=$(sqlite3 :memory: \
+            ".load /tmp/vec0.so sqlite3_vec_init" \
+            "SELECT hex(vec_normalize('[3.0, 4.0]'));")
+          echo "normalize result: $norm"
+          if [ "$norm" != "9A99193FCDCC4C3F" ]; then
+            echo "::error::vec_normalize missing or wrong (got: $norm)"
+            echo "::error::Expected 9A99193FCDCC4C3F from vec_normalize('[3.0, 4.0]')"
+            exit 1
+          fi
+          echo "✓ fork's vec_normalize(x) present in shipped image"
 
       - name: Verify :latest points at the sha image
         run: |

@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.6.1
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.7.0
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -544,7 +544,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.6.1`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.7.0`).                    |
 
 ### How to use the container
 
@@ -553,7 +553,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.6.1
+docker pull ghcr.io/bengtfrost/rag-server:v2.7.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -565,6 +565,67 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v2.7.0 — 2026-12-13
+
+Chunk-size tracking, `list-collections` enhancement, and CI test coverage.
+New schema column and new warnings, no API changes to existing commands,
+no new dependencies.
+
+- **Chunk-size tracking per collection.** New column
+  `collections.chunk_size INTEGER` (added via `ALTER TABLE` on upgrade,
+  no data migration; existing collections start at NULL since we can't
+  retroactively know their ingestion size). Populated on first ingest
+  into an empty collection. Subsequent ingests compare the configured
+  `RAG_CHUNK_SIZE` against the stored value and emit a warning when
+  they differ — mixed-size chunks within one collection degrade
+  retrieval quality (embedding distribution shifts, chunk-boundary
+  context differs, reranker calibration is off between short and long
+  chunks) in ways that don't fail tests but do hurt recall. Passing
+  `--force` re-ingests all files at the current size, resolving the
+  mismatch.
+
+- **`list-collections` shows rescore state and chunk size.** Output is
+  now `• name: N documents (M chunks, Kt) [brute-force|rescore]`.
+  Both the chunk size (`?` for empty/pre-2.7.0 collections) and the
+  rescore flag become visible without SQL.
+
+- **`create-collection` message clarified.** Running it on an existing
+  collection now says `already existed` rather than `is now ready`,
+  which was misleading. Behaviour is unchanged — the operation was and
+  remains idempotent.
+
+- **Unit tests for the rescore path.** Five new tests in `src/db.rs`:
+  `get_chunk_texts` order preservation, `enable_rescore` idempotency,
+  brute-force dispatch when rescore is disabled, `search_with_rescore`
+  id-join, and `chunk_size` first-ingest-only semantics. CI now runs
+  `cargo test --locked` in the lint job (it previously did not) and
+  installs `vec0.so` into `resources/extensions/` before the test step
+  so the extension load path is actually exercised. These are the
+  tests that would have caught the three pre-existing bugs that 2.6.x
+  fixed.
+
+- **CI smoke test extended to `vec_normalize`.** The existing
+  `vec_quantize_int8(x, 'unit')` assertion covers the rescore search
+  path; `vec_normalize` is exercised by both the `enable_rescore`
+  backfill and the `search_with_rescore` MATCH clause. A fork build
+  that dropped it would silently break rescore while leaving
+  `search_brute_force` working. The smoke test now asserts both.
+
+- **`env.example` chunk-size comment rewritten.** The previous text
+  conflated two failure modes. Within a single document, re-ingesting
+  with `--force` always deletes old chunks first — no coexistence. The
+  real risk is mixed chunk sizes *across* documents in one collection,
+  which happens silently when `RAG_CHUNK_SIZE` changes without
+  `--force`. The rewritten comment names the actual failure mode and
+  points at the new v2.7.0 tracking.
+
+Known limitations deferred to a later release:
+- Batched `ingest_directory` (single `get_embeddings` call across
+  files). Still deferred from v2.5.0; needs a per-file fallback path
+  to preserve error granularity.
+- Real at-scale benchmark of rescore vs brute-force. README still
+  attributes the fork's ~24× figure as unverified at iGPU scale.
 
 ### v2.6.1 — 2026-12-12
 

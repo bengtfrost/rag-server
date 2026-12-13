@@ -37,6 +37,7 @@ pub async fn add_documents(
     {
         let db_guard = db.lock().await;
         db_guard.insert_collection(&args.collection)?;
+        db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
     }
 
     // One query for every id — instead of a lock+query per document.

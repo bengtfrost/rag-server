@@ -64,6 +64,7 @@ pub async fn ingest_file(
     {
         let db_guard = db.lock().await;
         db_guard.insert_collection(&args.collection)?;
+        db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
         if db_guard.doc_exists(&args.collection, &doc_id)? && !args.force {
             return Ok(format!(
                 "Warning: '{}' is already indexed in '{}'. No changes made.",

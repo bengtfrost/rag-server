@@ -21,14 +21,22 @@ pub async fn create_collection(
     args: CreateCollectionArgs,
 ) -> anyhow::Result<String> {
     let mut db_guard = db.lock().await;
+    let existed = db_guard.collection_exists(&args.name)?;
     db_guard.insert_collection(&args.name)?;
+
+    let state = if existed {
+        "already existed"
+    } else {
+        "is now ready"
+    };
+
     if args.rescore {
         db_guard.enable_rescore(&args.name)?;
         Ok(format!(
-            "Collection '{}' is now ready (rescore enabled).",
+            "Collection '{}' {state} (rescore enabled).",
             args.name
         ))
     } else {
-        Ok(format!("Collection '{}' is now ready.", args.name))
+        Ok(format!("Collection '{}' {state}.", args.name))
     }
 }

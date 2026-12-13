@@ -137,6 +137,7 @@ pub async fn ingest_directory(
     {
         let db_guard = db.lock().await;
         db_guard.insert_collection(&args.collection)?;
+        db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
     }
 
     // Phase 1 — extract + chunk (parallel across files; each file is
