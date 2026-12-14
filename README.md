@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.7.0
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.8.0
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -28,11 +28,13 @@ The Rust RAG server is **not an HTTP server**. It communicates via:
 | **MCP Server Mode** | STDIO        | Started as a subprocess by Goose (or any MCP client). Uses stdin/stdout for JSON-RPC 2.0 messages. |
 | **CLI Mode**        | Command-line | Run directly from the terminal with subcommands (e.g. `query`, `ingest-file`).                     |
 
-**HTTP is only used outbound** — the RAG server makes HTTP requests to local services:
+**HTTP is only used outbound** — the RAG server calls *whichever* OpenAI-compatible endpoints you configure:
 
-- **BGE-M3 embedding** (default port 11435)
-- **Reranker** (default port 11436 / 11437)
-- **Local LLM for query expansion** (default port 4000 via Agentgateway, or direct at 11434)
+- **Embed** — compiled default `http://localhost:11435/v1/embeddings`, model `bge-m3`
+- **Rerank** — compiled default `http://localhost:11436/rerank`, model `bge-reranker-v2-m3`
+- **Expand** — compiled default `http://localhost:4000/v1/chat/completions`
+
+The **reference stack** is llama.cpp on those ports; that's what the compiled defaults and CI smoke tests reflect. Ollama, vLLM, and OpenAI-compatible cloud APIs also work — see `env.example`'s **Backends** section for ready-to-uncomment recipes. To see which endpoints a running configuration actually uses, run `rag-server-mcp config`.
 
 The RAG server never serves HTTP — it only consumes.
 
@@ -309,6 +311,7 @@ extensions:
 - `delete_documents` — Deletes one or more documents from a collection.
 - `delete_collection` — Removes an entire collection and all its data.
 - `clear_cache` — Clears the in-memory query cache.
+- `config_dump` — Print the fully resolved configuration with source annotations (v2.8.0+).
 
 ---
 
@@ -322,6 +325,10 @@ The same binary acts as a full-featured command-line tool. Run without arguments
 
 # Subcommand help
 ./target/release/rag-server-mcp ingest-directory --help
+
+# Print the fully resolved configuration (endpoints, models, chunk size, paths)
+# with source annotations — useful for diagnosing backend connection issues
+./target/release/rag-server-mcp config
 ```
 
 ### Collection management
@@ -544,7 +551,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.7.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.8.0`).                    |
 
 ### How to use the container
 
@@ -553,7 +560,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.7.0
+docker pull ghcr.io/bengtfrost/rag-server:v2.8.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -565,6 +572,46 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v2.8.0 — 2026-12-14
+
+Backend-agnostic documentation, `config` subcommand, and a CI-friendly
+config-dump tool. No breaking changes, no new dependencies.
+
+- **`env.example` rewritten to lead with backend recipes.** The
+  compiled defaults point at the reference stack (llama.cpp on :11435
+  embed, :11436 BGE rerank, :4000 expand) — users on that stack need
+  no config. For ollama, vLLM, OpenAI-compatible cloud APIs, or
+  llama.cpp with a different model, `env.example` now provides
+  ready-to-uncomment recipes instead of a single universal template.
+  Addresses the "the defaults look universal but they're not" gap —
+  the compiled values were always the reference stack, not a
+  universal claim. Hardware presets at the bottom now tune only
+  tuning values (chunk size, batch size, rerank K, concurrency);
+  model selection lives in the Backends section.
+
+- **New `config` CLI subcommand and `config_dump` MCP tool.** Prints
+  the fully resolved configuration — endpoints, models, chunk size,
+  timeouts, paths — with source annotations (`env` if the underlying
+  env var was set, `default` otherwise). Auth tokens are shown as
+  `<set>`/`<unset>`, never printed. Solves "why can't I connect to
+  my backend?" — the current `RUST_LOG=info` startup line shows paths
+  but not endpoints or models. Output covers all 21 `Config` fields:
+  `[Embed]` includes `max_retries`, and a dedicated `[Timeouts]`
+  section separates `http_timeout_secs` (the main 4 h default) from
+  `expand_timeout_secs` (3 s).
+
+- **README Communication Model clarified.** The "HTTP is only used
+  outbound" section now names the compiled defaults per endpoint
+  explicitly and points at `env.example`'s Backends section for
+  switching. Previously the README implied the RAG server bundled a
+  specific stack — it doesn't; it's a client.
+
+- **Stale `goose-<name>` comment in `env.example` fixed.** The old
+  comment said `goose-<name>` passes BGE (Swedish). Actual behaviour
+  after the v2.7.0 zshrc fix: `goose-<name>` = default mxbai,
+  `goose-<name>-en` = alias of default, `goose-<name>-sv` = BGE.
+  Documentation-only.
 
 ### v2.7.0 — 2026-12-13
 
