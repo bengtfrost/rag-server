@@ -138,6 +138,156 @@ impl Config {
         Path::new(&self.vec0_extension_path).is_file()
     }
 
+    /// Human-readable dump of the fully resolved configuration, with
+    /// source annotations (`env` if the underlying env var was set,
+    /// `default` otherwise). Auth tokens are shown as `<set>`/`<unset>`
+    /// — never printed. Useful for diagnosing "why can't I connect to
+    /// my backend?" — the `RUST_LOG=info` startup line shows paths but
+    /// not endpoints or models.
+    ///
+    /// Consumed by the `config` CLI subcommand and the `config_dump` MCP
+    /// tool. Every field of [`Config`] is printed — if you add a field
+    /// to the struct, add it here too (the unit-less `describe` tests
+    /// would not catch a missing line, so this doc comment is the
+    /// contract).
+    ///
+    /// Value column is padded to 60 chars — enough for the longest
+    /// resolved path on a standard install. If a value exceeds 60 the
+    /// `[source]` marker on that line shifts right but the rest of the
+    /// columns stay aligned.
+    #[must_use]
+    #[allow(clippy::vec_init_then_push)]
+    pub fn describe(&self) -> String {
+        // Imperative Vec::new() + push() rather than `vec![...]` for
+        // readability: 50+ pushes interleaved with section headers and
+        // blank-line separators. A vec! literal would be one 50-line
+        // expression where inserting a new field (or a future
+        // conditional line) is awkward. clippy prefers the literal
+        // form; this opts out.
+        let env_set = |var: &str| env::var(var).is_ok();
+        let src = |var: &str| if env_set(var) { "env" } else { "default" };
+
+        let fmt_line = |k: &str, v: &str, s: &str| format!("  {k:<28} = {v:<60} [{s}]");
+        let opt_disp = |v: Option<usize>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
+        let tok_disp = |v: &Option<String>| {
+            if v.is_some() {
+                "<set>".to_string()
+            } else {
+                "<unset>".to_string()
+            }
+        };
+
+        let mut lines: Vec<String> = Vec::new();
+        lines.push("Resolved configuration:".to_string());
+
+        lines.push(String::new());
+        lines.push("[Embed]".to_string());
+        lines.push(fmt_line("url", &self.embed_url, src("RAG_EMBED_URL")));
+        lines.push(fmt_line("model", &self.embed_model, src("RAG_EMBED_MODEL")));
+        lines.push(fmt_line(
+            "max_retries",
+            &self.embed_max_retries.to_string(),
+            src("RAG_EMBED_MAX_RETRIES"),
+        ));
+
+        lines.push(String::new());
+        lines.push("[Rerank]".to_string());
+        lines.push(fmt_line("url", &self.rerank_url, src("RAG_RERANK_URL")));
+        lines.push(fmt_line(
+            "model",
+            &self.rerank_model,
+            src("RAG_RERANK_MODEL"),
+        ));
+        lines.push(fmt_line(
+            "k",
+            &self.rerank_candidates.to_string(),
+            src("RAG_RERANK_K"),
+        ));
+        lines.push(fmt_line(
+            "min_score",
+            &self.rerank_min_score.to_string(),
+            src("RAG_RERANK_MIN_SCORE"),
+        ));
+        lines.push(fmt_line(
+            "min_candidates",
+            &opt_disp(self.rerank_min_candidates),
+            src("RAG_RERANK_MIN_CANDIDATES"),
+        ));
+
+        lines.push(String::new());
+        lines.push("[Expand]".to_string());
+        lines.push(fmt_line("url", &self.expand_url, src("RAG_EXPAND_URL")));
+        lines.push(fmt_line(
+            "auth_token",
+            &tok_disp(&self.expand_auth_token),
+            "-",
+        ));
+
+        lines.push(String::new());
+        lines.push("[Timeouts]".to_string());
+        lines.push(fmt_line(
+            "http_timeout_secs",
+            &self.timeout_secs.to_string(),
+            src("RAG_TIMEOUT_SECS"),
+        ));
+        lines.push(fmt_line(
+            "expand_timeout_secs",
+            &self.expand_timeout_secs.to_string(),
+            src("RAG_EXPAND_TIMEOUT_SECS"),
+        ));
+
+        lines.push(String::new());
+        lines.push("[Chunking]".to_string());
+        lines.push(fmt_line(
+            "chunk_size",
+            &self.chunk_size.to_string(),
+            src("RAG_CHUNK_SIZE"),
+        ));
+        lines.push(fmt_line(
+            "chunk_overlap",
+            &self.chunk_overlap.to_string(),
+            src("RAG_CHUNK_OVERLAP"),
+        ));
+
+        lines.push(String::new());
+        lines.push("[Concurrency]".to_string());
+        lines.push(fmt_line(
+            "max_concurrent_files",
+            &self.max_concurrent_files.to_string(),
+            src("RAG_MAX_CONCURRENT_FILES"),
+        ));
+        lines.push(fmt_line(
+            "embed_batch_size",
+            &self.embed_batch_size.to_string(),
+            src("RAG_BATCH_SIZE"),
+        ));
+        lines.push(fmt_line(
+            "max_concurrent_requests",
+            &opt_disp(self.max_concurrent_requests),
+            src("RAG_MAX_CONCURRENT_REQUESTS"),
+        ));
+
+        lines.push(String::new());
+        lines.push("[Rescore]".to_string());
+        lines.push(fmt_line(
+            "oversample",
+            &self.rescore_oversample.to_string(),
+            src("RAG_RESCORE_OVERSAMPLE"),
+        ));
+
+        lines.push(String::new());
+        lines.push("[Paths]".to_string());
+        lines.push(fmt_line("db_path", &self.db_path, src("RAG_DB_PATH")));
+        lines.push(fmt_line("tokenizer_path", &self.tokenizer_path, "-"));
+        lines.push(fmt_line(
+            "vec0_extension_path",
+            &self.vec0_extension_path,
+            "-",
+        ));
+
+        lines.join("\n")
+    }
+
     fn validate(&self) -> Result<()> {
         // Hard-fail at 0: each of these panics at runtime, produces silent
         // empty results, or hangs the pipeline when left at its zero value.

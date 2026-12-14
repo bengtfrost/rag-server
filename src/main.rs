@@ -78,6 +78,8 @@ enum Commands {
     EnableRescore(EnableRescoreArgs),
     #[command(about = "Clear cache")]
     ClearCache,
+    #[command(about = "Print the fully resolved configuration with source annotations")]
+    Config,
 }
 
 #[tokio::main]
@@ -292,6 +294,17 @@ async fn run_server() -> anyhow::Result<()> {
 
 async fn run_cli(command: Commands) -> anyhow::Result<()> {
     let cfg = Config::from_env()?;
+
+    // `config` only needs `cfg` — skip constructing the DB and HTTP client
+    // so it still works when vec0.so is missing or the client can't build.
+    // A user running this command is often diagnosing *why* something
+    // failed to load, so making it depend on the load succeeding would
+    // defeat the purpose.
+    if matches!(command, Commands::Config) {
+        println!("{}", cfg.describe());
+        return Ok(());
+    }
+
     let db = Arc::new(Mutex::new(Db::new(&cfg.db_path)?));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs))
@@ -340,6 +353,9 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
                  cache."
             );
         }
+        // `Config` was handled by the early-return above. This arm is
+        // unreachable but must exist to keep the match exhaustive.
+        Commands::Config => unreachable!("Commands::Config handled by early return"),
     }
     Ok(())
 }

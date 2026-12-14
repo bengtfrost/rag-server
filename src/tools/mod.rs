@@ -140,6 +140,11 @@ pub fn list_tools() -> Vec<serde_json::Value> {
             "Clear the query cache (TTL-based cache with LRU eviction)",
             json!({ "type": "object", "properties": {} }),
         ),
+        tool_descriptor(
+            "config_dump",
+            "Print the fully resolved configuration with source annotations. Useful for debugging backend connectivity issues (wrong URL, missing model name, etc.). Auth tokens are shown as <set>/<unset>, never printed.",
+            json!({ "type": "object", "properties": {} }),
+        ),
     ]
 }
 
@@ -219,6 +224,7 @@ pub async fn call_tool(
             crate::cache::QUERY_CACHE.clear();
             Ok("✓ Cache cleared. All cached queries have been removed.".to_string())
         }
+        "config_dump" => Ok(cfg.describe()),
         _ => Err(anyhow::anyhow!("Unknown tool: {name}")),
     }
 }
