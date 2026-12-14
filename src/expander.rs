@@ -37,7 +37,7 @@ pub async fn expand_query(client: &Client, cfg: &Config, query: &str) -> String 
         Ingen introduktion, inga punktlistor och inga citattecken."
     );
     let payload = json!({
-        "model": "local-llama-server",
+        "model": cfg.expand_model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1,
         "max_tokens": 50,

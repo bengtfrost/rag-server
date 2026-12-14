@@ -601,6 +601,16 @@ config-dump tool. No breaking changes, no new dependencies.
   section separates `http_timeout_secs` (the main 4 h default) from
   `expand_timeout_secs` (3 s).
 
+- **`RAG_EXPAND_MODEL` — new env var.** The expander previously sent a
+  hardcoded `"local-llama-server"` model name, matching the reference
+  Agentgateway config. Ollama, vLLM, and cloud-proxy users whose chat
+  model is named differently would get a 400 from the expander on every
+  query (graceful failure — the query succeeds without synonyms, but
+  the expander is silently disabled). Now configurable; default stays
+  `"local-llama-server"` so existing setups see no change.
+  `config` output now includes the model under `[Expand]`, bringing the
+  field count to 22.
+
 - **README Communication Model clarified.** The "HTTP is only used
   outbound" section now names the compiled defaults per endpoint
   explicitly and points at `env.example`'s Backends section for

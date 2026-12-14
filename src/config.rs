@@ -27,6 +27,7 @@ pub const VEC0_SYSTEM_LOADER: &str = "vec0";
 const DEFAULT_EMBED_URL: &str = "http://localhost:11435/v1/embeddings";
 const DEFAULT_RERANK_URL: &str = "http://localhost:11436/rerank";
 const DEFAULT_EXPAND_URL: &str = "http://localhost:4000/v1/chat/completions";
+const DEFAULT_EXPAND_MODEL: &str = "local-llama-server";
 const DEFAULT_EMBED_MODEL: &str = "bge-m3";
 const DEFAULT_RERANK_MODEL: &str = "bge-reranker-v2-m3";
 
@@ -43,6 +44,11 @@ pub struct Config {
     /// OpenAI-compatible chat-completions endpoint used by `expander.rs`.
     /// Empty token (see `expand_auth_token`) means no auth header is sent.
     pub expand_url: String,
+    /// Model name sent to `expand_url`. Defaults to `"local-llama-server"`,
+    /// which is the reference Agentgateway config. Set this when your
+    /// gateway/ollama/vLLM expects a different chat-model name — otherwise
+    /// the expander request 400s (fails gracefully, still a wasted 3 s).
+    pub expand_model: String,
 
     pub embed_model: String,
     pub rerank_model: String,
@@ -97,6 +103,7 @@ impl Config {
             embed_url: env_string("RAG_EMBED_URL", DEFAULT_EMBED_URL),
             rerank_url: env_string("RAG_RERANK_URL", DEFAULT_RERANK_URL),
             expand_url: env_string("RAG_EXPAND_URL", DEFAULT_EXPAND_URL),
+            expand_model: env_string("RAG_EXPAND_MODEL", DEFAULT_EXPAND_MODEL),
 
             embed_model: env_string("RAG_EMBED_MODEL", DEFAULT_EMBED_MODEL),
             rerank_model: env_string("RAG_RERANK_MODEL", DEFAULT_RERANK_MODEL),
@@ -217,6 +224,11 @@ impl Config {
         lines.push(String::new());
         lines.push("[Expand]".to_string());
         lines.push(fmt_line("url", &self.expand_url, src("RAG_EXPAND_URL")));
+        lines.push(fmt_line(
+            "model",
+            &self.expand_model,
+            src("RAG_EXPAND_MODEL"),
+        ));
         lines.push(fmt_line(
             "auth_token",
             &tok_disp(&self.expand_auth_token),
