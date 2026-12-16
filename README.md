@@ -686,12 +686,15 @@ announcement motivated both changes.
 
 - **Unit tests.** Two new tests in `src/expander.rs`:
   `expand_query_fallback_on_unreachable_url` and
-  `expand_query_no_expansion_needed`. Five new tests in `src/db.rs` for
-  the versioning path: `insert_creates_generation_1_for_new_doc`,
+  `expand_query_no_expansion_needed`. Seven new tests in `src/db.rs`:
+  five for the versioning path (`insert_creates_generation_1_for_new_doc`,
   `force_reingest_preserves_old_generation`,
   `rollback_flips_active_generation`, `prune_removes_old_generations`,
-  `search_returns_only_active_generation`. `cargo test` now runs **16
-  tests** (was 11 at v2.8.0, was 9 at v2.7.0).
+  `search_returns_only_active_generation`) plus two for the stats/prune
+  refinements found during the smoke test
+  (`total_stats_counts_all_generations`,
+  `prune_keeps_active_generation_even_after_rollback`). `cargo test`
+  now runs **18 tests** (was 9 at v2.8.0).
 
 ### v2.8.0 — 2026-12-14
 
