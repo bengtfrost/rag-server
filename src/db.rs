@@ -83,10 +83,35 @@ impl Db {
                 collection TEXT,
                 text TEXT,
                 parent_id TEXT,
-                chunk_index INTEGER
+                chunk_index INTEGER,
+                generation INTEGER DEFAULT 1,
+                active INTEGER DEFAULT 1
             )",
             [],
         )?;
+
+        // v2.9.0 migration: versioned indexing. `generation` tracks each
+        // parent_id's version history; `active` marks the currently searchable
+        // version. Existing rows get generation=1, active=1 — additive, no
+        // re-ingest, no data migration. Search paths filter `WHERE active=1`.
+        //
+        // MUST run AFTER the `CREATE TABLE IF NOT EXISTS docs` above. On a
+        // fresh DB (or any `:memory:` test), the table does not exist before
+        // that point, and `ALTER TABLE docs` would fail with "no such table:
+        // docs". On pre-v2.9.0 DBs the CREATE is a no-op and the ALTERs add
+        // the columns. On fresh DBs the columns are already present from the
+        // CREATE, so the PRAGMA guard skips the ALTERs. Both paths converge
+        // at the same schema.
+        if !column_exists(&conn, "docs", "generation")? {
+            conn.execute(
+                "ALTER TABLE docs ADD COLUMN generation INTEGER DEFAULT 1",
+                [],
+            )?;
+        }
+        if !column_exists(&conn, "docs", "active")? {
+            conn.execute("ALTER TABLE docs ADD COLUMN active INTEGER DEFAULT 1", [])?;
+        }
+
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_docs_parent ON docs(collection, parent_id)",
             [],
@@ -175,6 +200,31 @@ impl Db {
     }
 
     pub fn get_collection_stats(&self, name: &str) -> Result<(i64, i64)> {
+        let doc_count: i64 = self.conn.query_row(
+            "SELECT COUNT(DISTINCT parent_id) FROM docs
+             WHERE collection = ? AND active = 1",
+            [name],
+            |row| row.get(0),
+        )?;
+        let chunk_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM docs
+             WHERE collection = ? AND active = 1",
+            [name],
+            |row| row.get(0),
+        )?;
+        Ok((doc_count, chunk_count))
+    }
+
+    /// Total document and chunk counts for a collection, across **all**
+    /// generations. Compare with [`Db::get_collection_stats`], which
+    /// counts only the active generation (what the user sees and queries
+    /// against). This method is for delete operations — the total is
+    /// what was actually removed from disk.
+    ///
+    /// Doc count is identical between the two (distinct `parent_id` is
+    /// unaffected by the active filter), so only chunk count differs on
+    /// versioned collections.
+    pub fn get_collection_total_stats(&self, name: &str) -> Result<(i64, i64)> {
         let doc_count: i64 = self.conn.query_row(
             "SELECT COUNT(DISTINCT parent_id) FROM docs WHERE collection = ?",
             [name],
@@ -334,7 +384,7 @@ impl Db {
                     COALESCE(c.rescore_enabled, 0) AS rescore_enabled,
                     c.chunk_size
              FROM collections c
-             LEFT JOIN docs d ON c.name = d.collection
+             LEFT JOIN docs d ON c.name = d.collection AND d.active = 1
              GROUP BY c.name
              ORDER BY c.name",
         )?;
@@ -414,7 +464,7 @@ impl Db {
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         let rescore = Self::query_rescore_enabled(&tx, coll)?;
-        Self::insert_chunks_inner(&tx, coll, parent_id, chunks, embs, rescore)?;
+        Self::versioned_insert_inner(&tx, coll, parent_id, chunks, embs, rescore)?;
         tx.commit()?;
         QUERY_CACHE.clear();
         Ok(())
@@ -428,50 +478,200 @@ impl Db {
         let tx = self.conn.transaction()?;
         let rescore = Self::query_rescore_enabled(&tx, collection)?;
         for (doc_id, chunks, embs) in data {
-            Self::insert_chunks_inner(&tx, collection, doc_id, chunks, embs, rescore)?;
+            Self::versioned_insert_inner(&tx, collection, doc_id, chunks, embs, rescore)?;
         }
         tx.commit()?;
         QUERY_CACHE.clear();
         Ok(())
     }
 
-    fn insert_chunks_inner(
+    /// Roll `parent_id` back to a previous generation. If `to_generation` is
+    /// `None`, flips to the highest generation *below* the current active
+    /// one. Returns the generation number now active.
+    ///
+    /// Pointer flip (two UPDATEs), reversible. If you roll back and then
+    /// re-ingest, the next generation number is `MAX(generation) + 1` —
+    /// not the rolled-back-from number — so the historical generations
+    /// stay distinct.
+    pub fn rollback_document(
+        &mut self,
+        collection: &str,
+        parent_id: &str,
+        to_generation: Option<i64>,
+    ) -> Result<i64> {
+        let current: i64 = self
+            .conn
+            .query_row(
+                "SELECT generation FROM docs
+                 WHERE collection = ? AND parent_id = ? AND active = 1
+                 LIMIT 1",
+                params![collection, parent_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "No active generation for '{parent_id}' in collection '{collection}'"
+                )
+            })?;
+
+        let target = if let Some(g) = to_generation {
+            let exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM docs
+                 WHERE collection = ? AND parent_id = ? AND generation = ?",
+                params![collection, parent_id, g],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                anyhow::bail!("Generation {g} does not exist for '{parent_id}' in '{collection}'");
+            }
+            g
+        } else {
+            let prev: Option<i64> = self.conn.query_row(
+                "SELECT MAX(generation) FROM docs
+                 WHERE collection = ? AND parent_id = ? AND generation < ?",
+                params![collection, parent_id, current],
+                |r| r.get(0),
+            )?;
+            match prev {
+                Some(p) => p,
+                None => anyhow::bail!(
+                    "No previous generation for '{parent_id}' in '{collection}' \
+                     (current generation is {current})"
+                ),
+            }
+        };
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE docs SET active = 0
+             WHERE collection = ? AND parent_id = ? AND active = 1",
+            params![collection, parent_id],
+        )?;
+        tx.execute(
+            "UPDATE docs SET active = 1
+             WHERE collection = ? AND parent_id = ? AND generation = ?",
+            params![collection, parent_id, target],
+        )?;
+        tx.commit()?;
+        QUERY_CACHE.clear();
+        Ok(target)
+    }
+
+    /// Delete generations beyond the `keep_last` most-recent per `parent_id`
+    /// in `collection`. The currently-active generation is always kept
+    /// even if it isn't in the top `keep_last` by generation number (e.g.
+    /// after a rollback). Returns total generations deleted.
+    pub fn prune_generations(&mut self, collection: &str, keep_last: i64) -> Result<usize> {
+        use std::collections::HashSet;
+        if keep_last < 1 {
+            anyhow::bail!("keep_last must be >= 1 (got {keep_last})");
+        }
+
+        let tx = self.conn.transaction()?;
+
+        let parents: Vec<(String, i64)> = {
+            let mut s = tx.prepare(
+                "SELECT DISTINCT parent_id, generation FROM docs
+                 WHERE collection = ? AND active = 1",
+            )?;
+            let result: Vec<(String, i64)> = s
+                .query_map([collection], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            result
+        };
+
+        let mut total_deleted = 0usize;
+
+        for (parent_id, active_gen) in parents {
+            let all_gens: Vec<i64> = {
+                let mut s = tx.prepare(
+                    "SELECT DISTINCT generation FROM docs
+                     WHERE collection = ? AND parent_id = ?
+                     ORDER BY generation DESC",
+                )?;
+                let result: Vec<i64> = s
+                    .query_map(params![collection, parent_id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                result
+            };
+
+            let mut keep: HashSet<i64> =
+                all_gens.iter().take(keep_last as usize).copied().collect();
+            keep.insert(active_gen);
+
+            for generation in all_gens {
+                if keep.contains(&generation) {
+                    continue;
+                }
+                let ids: Vec<String> = {
+                    let mut s = tx.prepare(
+                        "SELECT id FROM docs
+                         WHERE collection = ? AND parent_id = ? AND generation = ?",
+                    )?;
+                    let result: Vec<String> = s
+                        .query_map(params![collection, parent_id, generation], |r| r.get(0))?
+                        .collect::<Result<_, _>>()?;
+                    result
+                };
+                if ids.is_empty() {
+                    continue;
+                }
+                let ph = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let param_refs: Vec<&dyn rusqlite::ToSql> =
+                    ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                tx.execute(
+                    &format!("DELETE FROM vectors WHERE id IN ({ph})"),
+                    rusqlite::params_from_iter(param_refs.clone()),
+                )?;
+                tx.execute(
+                    &format!("DELETE FROM vectors_coarse WHERE id IN ({ph})"),
+                    rusqlite::params_from_iter(param_refs),
+                )?;
+                tx.execute(
+                    "DELETE FROM docs
+                     WHERE collection = ? AND parent_id = ? AND generation = ?",
+                    params![collection, parent_id, generation],
+                )?;
+                total_deleted += 1;
+            }
+        }
+
+        tx.commit()?;
+        if total_deleted > 0 {
+            QUERY_CACHE.clear();
+        }
+        Ok(total_deleted)
+    }
+
+    /// Stage new chunks for a parent at `generation` with `active=0`
+    /// (invisible to search). Does NOT delete the previous generation —
+    /// rollback via `rollback_document` relies on that.
+    fn stage_chunks_inner(
         conn: &Connection,
         collection: &str,
         parent_id: &str,
         chunks: &[String],
         embs: &[Vec<f32>],
         rescore_enabled: bool,
+        generation: i64,
     ) -> Result<()> {
-        if chunks.len() != embs.len() {
-            anyhow::bail!(
-                "chunks/embeddings length mismatch: {} vs {}",
-                chunks.len(),
-                embs.len()
-            );
-        }
-
-        // Delete *all* existing chunks for this parent first so re-indexing with a
-        // smaller chunk count cannot leave orphans behind. The same helper also
-        // wipes matching rows from `vectors_coarse`, keeping the two tables in
-        // lockstep regardless of this collection's rescore flag.
-        delete_doc_chunks(conn, collection, parent_id)?;
-
         for (i, (text, emb)) in chunks.iter().zip(embs.iter()).enumerate() {
-            let chunk_id = format!("{collection}:{parent_id}_ch{i}");
+            // New ID format includes the generation number so two generations
+            // of the same parent never collide on `docs.id` (the TEXT primary
+            // key). Old pre-v2.9.0 chunks keep their `_ch{i}` format and work
+            // unchanged — the `active=1` filter doesn't care about ID shape.
+            let chunk_id = format!("{collection}:{parent_id}_g{generation}_ch{i}");
             let emb_json = serde_json::to_string(emb)?;
             conn.execute(
-                "INSERT INTO docs (id, collection, text, parent_id, chunk_index) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![chunk_id, collection, text, parent_id, i as i64],
+                "INSERT INTO docs (id, collection, text, parent_id, chunk_index, generation, active) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                params![chunk_id, collection, text, parent_id, i as i64, generation],
             )?;
             conn.execute(
                 "INSERT INTO vectors (id, collection, embedding) VALUES (?1, ?2, ?3)",
                 params![chunk_id, collection, emb_json],
             )?;
             if rescore_enabled {
-                // Same normalize-then-quantize as enable_rescore's backfill
-                // and search_with_rescore's MATCH. All three must agree.
                 conn.execute(
                     "INSERT INTO vectors_coarse (id, collection, embedding) \
                      VALUES (?1, ?2, vec_quantize_int8(vec_normalize(?3), 'unit'))",
@@ -480,6 +680,151 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    /// Verify the staged generation before cutover. Checks:
+    /// - docs row count for the staged gen matches `expected_chunks`
+    /// - vectors row count for the staged gen matches `expected_chunks`
+    /// - no NULL embeddings in vectors (and `vectors_coarse` if rescore enabled)
+    ///
+    /// An insert that "succeeds" can still produce a broken index (wrong
+    /// embedding model, dropped writes, truncated vectors). This is the
+    /// gate that catches that — the reason @Taylorkdev's concern about
+    /// "the previous version must remain searchable" is fully addressed
+    /// only when the *new* generation is verified before cutover.
+    fn verify_generation_inner(
+        conn: &Connection,
+        collection: &str,
+        parent_id: &str,
+        generation: i64,
+        expected_chunks: usize,
+        rescore_enabled: bool,
+    ) -> Result<()> {
+        let doc_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM docs
+             WHERE collection = ? AND parent_id = ? AND generation = ?",
+            params![collection, parent_id, generation],
+            |r| r.get(0),
+        )?;
+        if doc_count as usize != expected_chunks {
+            anyhow::bail!(
+                "staged generation docs count mismatch: got {doc_count}, expected {expected_chunks}"
+            );
+        }
+
+        let vec_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM vectors v
+             JOIN docs d ON v.id = d.id
+             WHERE d.collection = ? AND d.parent_id = ? AND d.generation = ?",
+            params![collection, parent_id, generation],
+            |r| r.get(0),
+        )?;
+        if vec_count as usize != expected_chunks {
+            anyhow::bail!(
+                "staged generation vectors count mismatch: got {vec_count}, expected {expected_chunks}"
+            );
+        }
+
+        let vec_null: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM vectors v
+             JOIN docs d ON v.id = d.id
+             WHERE d.collection = ? AND d.parent_id = ? AND d.generation = ?
+               AND v.embedding IS NULL",
+            params![collection, parent_id, generation],
+            |r| r.get(0),
+        )?;
+        if vec_null > 0 {
+            anyhow::bail!("staged generation has {vec_null} NULL vectors embeddings");
+        }
+
+        if rescore_enabled {
+            let coarse_null: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM vectors_coarse vc
+                 JOIN docs d ON vc.id = d.id
+                 WHERE d.collection = ? AND d.parent_id = ? AND d.generation = ?
+                   AND vc.embedding IS NULL",
+                params![collection, parent_id, generation],
+                |r| r.get(0),
+            )?;
+            if coarse_null > 0 {
+                anyhow::bail!("staged generation has {coarse_null} NULL vectors_coarse embeddings");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Flip active flags: new generation becomes active, all older become
+    /// inactive. Two UPDATEs — the "pointer flip" — cheap and reversible
+    /// via `rollback_document`.
+    fn cutover_generation_inner(
+        conn: &Connection,
+        collection: &str,
+        parent_id: &str,
+        generation: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "UPDATE docs SET active = 0
+             WHERE collection = ? AND parent_id = ? AND generation < ?",
+            params![collection, parent_id, generation],
+        )?;
+        conn.execute(
+            "UPDATE docs SET active = 1
+             WHERE collection = ? AND parent_id = ? AND generation = ?",
+            params![collection, parent_id, generation],
+        )?;
+        Ok(())
+    }
+
+    /// Orchestrate: get next generation number, stage, verify, cutover.
+    /// Runs inside the caller's transaction — a verification failure rolls
+    /// the whole thing back, leaving the previous active generation intact.
+    fn versioned_insert_inner(
+        conn: &Connection,
+        collection: &str,
+        parent_id: &str,
+        chunks: &[String],
+        embs: &[Vec<f32>],
+        rescore_enabled: bool,
+    ) -> Result<i64> {
+        if chunks.len() != embs.len() {
+            anyhow::bail!(
+                "chunks/embeddings length mismatch: {} vs {}",
+                chunks.len(),
+                embs.len()
+            );
+        }
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+
+        let new_gen: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(generation), 0) + 1 FROM docs
+             WHERE collection = ? AND parent_id = ?",
+            params![collection, parent_id],
+            |r| r.get(0),
+        )?;
+
+        Self::stage_chunks_inner(
+            conn,
+            collection,
+            parent_id,
+            chunks,
+            embs,
+            rescore_enabled,
+            new_gen,
+        )?;
+        Self::verify_generation_inner(
+            conn,
+            collection,
+            parent_id,
+            new_gen,
+            chunks.len(),
+            rescore_enabled,
+        )?;
+        Self::cutover_generation_inner(conn, collection, parent_id, new_gen)?;
+
+        Ok(new_gen)
     }
 
     pub fn get_chunk_texts(&self, chunk_ids: &[String]) -> Result<Vec<(String, String, String)>> {
@@ -558,7 +903,10 @@ impl Db {
             "SELECT v.id, d.text, v.distance
              FROM vectors v
              JOIN docs d ON v.id = d.id
-             WHERE v.collection = ?1 AND v.embedding MATCH ?2 AND k = ?3",
+             WHERE v.collection = ?1
+               AND d.active = 1
+               AND v.embedding MATCH ?2
+               AND k = ?3",
         )?;
         let rows = stmt.query_map(params![coll, emb_json, k as i64], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -592,9 +940,11 @@ impl Db {
         // (cosine), so it does not need the same treatment.
         let mut stmt = self.conn.prepare_cached(
             "WITH coarse AS (
-                SELECT id FROM vectors_coarse
-                WHERE collection = ?1
-                  AND embedding MATCH vec_quantize_int8(vec_normalize(?2), 'unit')
+                SELECT vc.id FROM vectors_coarse vc
+                JOIN docs cd ON vc.id = cd.id
+                WHERE vc.collection = ?1
+                  AND cd.active = 1
+                  AND vc.embedding MATCH vec_quantize_int8(vec_normalize(?2), 'unit')
                   AND k = ?3
              )
              SELECT v.id, d.text,
@@ -625,11 +975,14 @@ impl Db {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, bm25(docs_fts) as score
-         FROM docs_fts
-         WHERE docs_fts MATCH ?1 AND collection = ?2
-         ORDER BY bm25(docs_fts)
-         LIMIT ?3",
+            "SELECT f.id, bm25(docs_fts) AS score
+             FROM docs_fts f
+             JOIN docs d ON f.id = d.id
+             WHERE docs_fts MATCH ?1
+               AND d.collection = ?2
+               AND d.active = 1
+             ORDER BY bm25(docs_fts)
+             LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![safe_query, coll, k as i64], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -890,14 +1243,69 @@ mod rescore_tests {
         db.insert_collection("c").unwrap();
         insert_fake_chunks(&mut db, "c", "p", 3);
 
-        let requested = vec![
-            "c:p_ch2".to_string(),
-            "c:p_ch0".to_string(),
-            "c:p_ch1".to_string(),
-        ];
-        let got = db.get_chunk_texts(&requested).unwrap();
+        // Pull the actual IDs from the DB so the test doesn't hardcode the
+        // chunk-ID format. Any format change (like v2.9.0's generation
+        // infix) will still exercise the ordering contract.
+        let mut ids: Vec<String> = {
+            let mut s = db
+                .test_conn()
+                .prepare(
+                    "SELECT id FROM docs
+                     WHERE collection = 'c' AND parent_id = 'p'
+                     ORDER BY chunk_index",
+                )
+                .unwrap();
+            let v: Vec<String> = s
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            v
+        };
+        // Reverse the order — if get_chunk_texts ignores the input order and
+        // falls back to SQLite's key-order result, the assertion below fails.
+        ids.reverse();
+
+        let got = db.get_chunk_texts(&ids).unwrap();
         let got_ids: Vec<&str> = got.iter().map(|(id, _, _)| id.as_str()).collect();
-        assert_eq!(got_ids, vec!["c:p_ch2", "c:p_ch0", "c:p_ch1"]);
+        assert_eq!(got_ids, ids.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn search_dispatches_brute_force_when_rescore_disabled() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+
+        assert!(!db.is_rescore_enabled("c").unwrap());
+
+        let query = vec![0.1f32; 1024];
+        let results = db.search("c", query, 3, 8).unwrap();
+
+        assert_eq!(results.len(), 3);
+        for (id, _, dist) in &results {
+            assert!(id.starts_with("c:p_g1_ch"), "unexpected id: {id}");
+            assert!(dist.abs() < 1e-4, "expected ~0 distance, got {dist}");
+        }
+    }
+
+    #[test]
+    fn search_with_rescore_joins_on_id() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+        db.enable_rescore("c").unwrap();
+
+        assert!(db.is_rescore_enabled("c").unwrap());
+
+        let query = vec![0.1f32; 1024];
+        let results = db.search("c", query, 3, 8).unwrap();
+
+        // A broken id-join (e.g. rowid reintroduced) drops results here.
+        assert_eq!(results.len(), 3, "id-join must return all three chunks");
+        for (id, _, _) in &results {
+            assert!(id.starts_with("c:p_g1_ch"), "unexpected id: {id}");
+        }
     }
 
     #[test]
@@ -923,43 +1331,6 @@ mod rescore_tests {
     }
 
     #[test]
-    fn search_dispatches_brute_force_when_rescore_disabled() {
-        let mut db = test_db();
-        db.insert_collection("c").unwrap();
-        insert_fake_chunks(&mut db, "c", "p", 3);
-
-        assert!(!db.is_rescore_enabled("c").unwrap());
-
-        let query = vec![0.1f32; 1024];
-        let results = db.search("c", query, 3, 8).unwrap();
-
-        assert_eq!(results.len(), 3);
-        for (id, _, dist) in &results {
-            assert!(id.starts_with("c:p_ch"), "unexpected id: {id}");
-            assert!(dist.abs() < 1e-4, "expected ~0 distance, got {dist}");
-        }
-    }
-
-    #[test]
-    fn search_with_rescore_joins_on_id() {
-        let mut db = test_db();
-        db.insert_collection("c").unwrap();
-        insert_fake_chunks(&mut db, "c", "p", 3);
-        db.enable_rescore("c").unwrap();
-
-        assert!(db.is_rescore_enabled("c").unwrap());
-
-        let query = vec![0.1f32; 1024];
-        let results = db.search("c", query, 3, 8).unwrap();
-
-        // A broken id-join (e.g. rowid reintroduced) drops results here.
-        assert_eq!(results.len(), 3, "id-join must return all three chunks");
-        for (id, _, _) in &results {
-            assert!(id.starts_with("c:p_ch"), "unexpected id: {id}");
-        }
-    }
-
-    #[test]
     fn chunk_size_tracked_on_first_ingest_only() {
         let db = test_db();
         db.insert_collection("c").unwrap();
@@ -976,6 +1347,176 @@ mod rescore_tests {
             db.collection_chunk_size("c").unwrap(),
             Some(512),
             "chunk_size must not be overwritten by later mismatched ingests"
+        );
+    }
+
+    #[test]
+    fn insert_creates_generation_1_for_new_doc() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+
+        let active_gen: i64 = db
+            .test_conn()
+            .query_row(
+                "SELECT generation FROM docs
+                 WHERE parent_id = 'p' AND active = 1 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_gen, 1);
+    }
+
+    #[test]
+    fn force_reingest_preserves_old_generation() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3); // gen 1
+        insert_fake_chunks(&mut db, "c", "p", 5); // gen 2
+
+        let total: i64 = db
+            .test_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM docs
+                 WHERE collection = 'c' AND parent_id = 'p'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 8, "both generations should be preserved");
+
+        let active_count: i64 = db
+            .test_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM docs
+                 WHERE parent_id = 'p' AND active = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_count, 5, "gen 2 (5 chunks) should be active");
+    }
+
+    #[test]
+    fn rollback_flips_active_generation() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+        insert_fake_chunks(&mut db, "c", "p", 5);
+
+        let target = db.rollback_document("c", "p", None).unwrap();
+        assert_eq!(target, 1);
+
+        let active_count: i64 = db
+            .test_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM docs
+                 WHERE parent_id = 'p' AND active = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_count, 3, "gen 1 (3 chunks) should now be active");
+    }
+
+    #[test]
+    fn prune_removes_old_generations() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+        insert_fake_chunks(&mut db, "c", "p", 5);
+        insert_fake_chunks(&mut db, "c", "p", 7);
+
+        let deleted = db.prune_generations("c", 2).unwrap();
+        assert_eq!(deleted, 1, "should delete gen 1");
+
+        let gens: Vec<i64> = {
+            let mut s = db
+                .test_conn()
+                .prepare(
+                    "SELECT DISTINCT generation FROM docs
+                     WHERE parent_id = 'p' ORDER BY generation",
+                )
+                .unwrap();
+            let v: Vec<i64> = s
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            v
+        };
+        assert_eq!(gens, vec![2, 3], "gens 2 and 3 should remain");
+    }
+
+    #[test]
+    fn search_returns_only_active_generation() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3);
+        insert_fake_chunks(&mut db, "c", "p", 5);
+
+        let query = vec![0.1f32; 1024];
+        let results = db.search("c", query, 10, 8).unwrap();
+
+        assert_eq!(results.len(), 5, "only active gen 2 should be returned");
+        for (id, _, _) in &results {
+            assert!(id.contains("_g2_"), "expected gen 2 chunk, got: {id}");
+        }
+    }
+
+    #[test]
+    fn total_stats_counts_all_generations() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3); // gen 1
+        insert_fake_chunks(&mut db, "c", "p", 5); // gen 2
+
+        let (active_docs, active_chunks) = db.get_collection_stats("c").unwrap();
+        assert_eq!(active_docs, 1);
+        assert_eq!(active_chunks, 5, "active = gen 2 only");
+
+        let (total_docs, total_chunks) = db.get_collection_total_stats("c").unwrap();
+        assert_eq!(total_docs, 1);
+        assert_eq!(total_chunks, 8, "total = gen 1 + gen 2");
+    }
+
+    #[test]
+    fn prune_keeps_active_generation_even_after_rollback() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        insert_fake_chunks(&mut db, "c", "p", 3); // gen 1
+        insert_fake_chunks(&mut db, "c", "p", 5); // gen 2
+        insert_fake_chunks(&mut db, "c", "p", 7); // gen 3
+
+        // gen 3 is active now. Roll back explicitly to gen 1.
+        db.rollback_document("c", "p", Some(1)).unwrap();
+
+        // prune keep_last=1: keeps top 1 by generation number (gen 3) +
+        // the active generation (gen 1). Gen 2 is the only one that falls
+        // outside both.
+        let deleted = db.prune_generations("c", 1).unwrap();
+        assert_eq!(deleted, 1, "should only delete gen 2");
+
+        let remaining: Vec<i64> = {
+            let mut s = db
+                .test_conn()
+                .prepare(
+                    "SELECT DISTINCT generation FROM docs
+                     WHERE parent_id = 'p' ORDER BY generation",
+                )
+                .unwrap();
+            let v: Vec<i64> = s
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            v
+        };
+        assert_eq!(
+            remaining,
+            vec![1, 3],
+            "gen 1 (active) and gen 3 (most recent) kept"
         );
     }
 }

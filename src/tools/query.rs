@@ -9,7 +9,7 @@ use crate::cache::QUERY_CACHE;
 use crate::config::Config;
 use crate::db::Db;
 use crate::embedder::get_embeddings;
-use crate::expander::expand_query;
+use crate::expander::{ExpandOutcome, expand_query};
 use crate::reranker::rerank;
 
 #[derive(Debug, Deserialize, Args)]
@@ -43,7 +43,7 @@ pub async fn query(
     client: &reqwest::Client,
     args: QueryArgs,
 ) -> anyhow::Result<String> {
-    let optimized_query = expand_query(client, cfg, &args.query).await;
+    let (optimized_query, expand_outcome) = expand_query(client, cfg, &args.query).await;
     let query_preview = if optimized_query.len() > 80 {
         format!("{}...", &optimized_query[..80])
     } else {
@@ -87,7 +87,10 @@ pub async fn query(
     };
 
     if chunk_ids.is_empty() {
-        return Ok("Found nothing relevant.".to_string());
+        return Ok(prepend_expand_warning(
+            "Found nothing relevant.".to_string(),
+            &expand_outcome,
+        ));
     }
 
     debug!("{} candidates fetched, fetching text...", chunk_ids.len());
@@ -111,7 +114,10 @@ pub async fn query(
     .await?;
 
     if reranked.is_empty() {
-        return Ok("No sufficiently relevant matches.".to_string());
+        return Ok(prepend_expand_warning(
+            "No sufficiently relevant matches.".to_string(),
+            &expand_outcome,
+        ));
     }
 
     let elapsed = t0.elapsed();
@@ -134,7 +140,26 @@ pub async fn query(
         }
     }
 
-    Ok(results.join("\n\n---\n\n"))
+    Ok(prepend_expand_warning(
+        results.join("\n\n---\n\n"),
+        &expand_outcome,
+    ))
+}
+
+/// Prefix the query response with a visible warning when the expander
+/// failed. Success path is byte-identical to the pre-v2.9.0 format —
+/// only callers hitting an expander failure see the prefix.
+///
+/// The prefix is regenerated from the current `ExpandOutcome` every
+/// call, not cached — so a cached `chunk_ids` lookup still renders the
+/// warning correctly when the expander is broken.
+fn prepend_expand_warning(body: String, outcome: &ExpandOutcome) -> String {
+    match outcome {
+        ExpandOutcome::Ok => body,
+        ExpandOutcome::Failed { reason } => {
+            format!("⚠ Expander failed ({reason}): using fallback query\n\n{body}")
+        }
+    }
 }
 
 async fn run_search(

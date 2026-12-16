@@ -23,7 +23,7 @@ pub async fn delete_collection(
         ));
     }
 
-    let (doc_count, chunk_count) = db_guard.get_collection_stats(&args.name)?;
+    let (doc_count, chunk_count) = db_guard.get_collection_total_stats(&args.name)?;
     db_guard.delete_collection(&args.name)?;
 
     Ok(format!(

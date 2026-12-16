@@ -14,15 +14,20 @@ pub mod enable_rescore;
 pub mod ingest_directory;
 pub mod ingest_file;
 pub mod list_collections;
+pub mod prune_generations;
 pub mod query;
+pub mod rollback_document;
 
+pub use add_documents::AddDocumentsArgs;
 pub use create_collection::CreateCollectionArgs;
 pub use delete_collection::DeleteCollectionArgs;
 pub use delete_documents::DeleteDocumentsArgs;
 pub use enable_rescore::EnableRescoreArgs;
 pub use ingest_directory::IngestDirectoryArgs;
 pub use ingest_file::IngestFileArgs;
+pub use prune_generations::PruneGenerationsArgs;
 pub use query::QueryArgs;
+pub use rollback_document::RollbackDocumentArgs;
 
 pub fn list_tools() -> Vec<serde_json::Value> {
     vec![
@@ -145,6 +150,31 @@ pub fn list_tools() -> Vec<serde_json::Value> {
             "Print the fully resolved configuration with source annotations. Useful for debugging backend connectivity issues (wrong URL, missing model name, etc.). Auth tokens are shown as <set>/<unset>, never printed.",
             json!({ "type": "object", "properties": {} }),
         ),
+        tool_descriptor(
+            "rollback_document",
+            "Roll back a document to a previous indexed generation. Omit `generation` to flip to the immediately-previous one. Requires the document to have more than one generation (from --force re-ingest). New in v2.9.0.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "collection": {"type": "string"},
+                    "parent_id": {"type": "string"},
+                    "generation": {"type": "integer"}
+                },
+                "required": ["collection", "parent_id"]
+            }),
+        ),
+        tool_descriptor(
+            "prune_generations",
+            "Delete old index generations from a collection, keeping the most-recent `keep_last` per parent. Never deletes the currently-active generation. New in v2.9.0.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "collection": {"type": "string"},
+                    "keep_last": {"type": "integer", "default": 2}
+                },
+                "required": ["collection"]
+            }),
+        ),
     ]
 }
 
@@ -225,6 +255,20 @@ pub async fn call_tool(
             Ok("✓ Cache cleared. All cached queries have been removed.".to_string())
         }
         "config_dump" => Ok(cfg.describe()),
+        "rollback_document" => {
+            let args: rollback_document::RollbackDocumentArgs = serde_json::from_value(args)
+                .map_err(|e| {
+                    anyhow::anyhow!("Invalid arguments for 'rollback_document'. Error: {e}")
+                })?;
+            rollback_document::rollback_document(db, args).await
+        }
+        "prune_generations" => {
+            let args: prune_generations::PruneGenerationsArgs = serde_json::from_value(args)
+                .map_err(|e| {
+                    anyhow::anyhow!("Invalid arguments for 'prune_generations'. Error: {e}")
+                })?;
+            prune_generations::prune_generations(db, args).await
+        }
         _ => Err(anyhow::anyhow!("Unknown tool: {name}")),
     }
 }

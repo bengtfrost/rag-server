@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.8.0
+# 🚀 Sovereign RAG MCP Server (Rust) — v2.9.0
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -305,13 +305,15 @@ extensions:
 - `enable_rescore` — Opt an existing collection into int8 rescore and build its coarse int8 index. Idempotent. New in v2.6.0.
 - `ingest_file` — Chunks, tokenizes, and indexes a file via the iGPU.
 - `ingest_directory` — Bulk-ingests all matching files in a directory with parallel processing.
-- `add_documents` — Indexes raw text strings directly from JSON.
+- `add_documents` — Indexes raw text strings directly. Set force: true to stage a new generation for already-indexed IDs; roll back via rollback_document.
 - `query` — Hybrid semantic + BM25 keyword search with reranking. Uses the coarse + exact two-stage path on rescored collections automatically.
-- `list_collections` — Displays all local libraries and document counts.
+- `list_collections` — Displays all local libraries, with chunk counts, chunk size, and rescore flag per collection.
 - `delete_documents` — Deletes one or more documents from a collection.
 - `delete_collection` — Removes an entire collection and all its data.
 - `clear_cache` — Clears the in-memory query cache.
 - `config_dump` — Print the fully resolved configuration with source annotations (v2.8.0+).
+- `rollback_document` — Roll back a document to a previous indexed generation. Omit `generation` to flip to the immediately-previous one. Requires the document to have more than one generation (from `--force` re-ingest). New in v2.9.0.
+- `prune_generations` — Delete old index generations from a collection, keeping the most-recent `keep_last` per parent. Never deletes the currently-active generation. New in v2.9.0.
 
 ---
 
@@ -371,7 +373,7 @@ Index a single file into a collection.
   --force
 ```
 
-> **Tip:** `--force` clears the existing chunks for that document before re-ingesting. Use it after editing a file — without `--force` the ingest is a no-op if the document is already present.
+> **Tip:** `--force` stages a new *generation* of chunks for that document and flips the active pointer. The previous generation stays in the DB — invisible to search, available via `rollback-document`. Without `--force` the ingest is a no-op if the document is already present.
 
 ### 📚 Ingesting directories — `ingest-directory`
 
@@ -414,7 +416,58 @@ Directory indexing complete. 18 files · 42 chunks · collection: 'rag-server-mc
   ...
 ```
 
-> **Tip:** `ingest-directory` uses **absolute paths** as `doc_id`s, so files with the same basename in different directories do not collide. Re-run with `--force` after code changes to refresh the index.
+> **Tip:** `ingest-directory` uses **absolute paths** as `doc_id`s, so files with the same basename in different directories do not collide. Re-run with `--force` after code changes to refresh the index. Under v2.9.0+ `--force` stages a new generation per file and flips the active pointer; the previous generation stays in the DB — invisible to search, available via `rollback-document`.
+
+### 📝 Adding raw text — `add-documents`
+
+Index text strings directly without a file on disk. Useful for one-off additions, scripted text ingestion, or testing without crafting files.
+
+```bash
+# Index two documents from literal strings
+./target/release/rag-server-mcp add-documents \
+  --collection notes \
+  --ids doc1 --ids doc2 \
+  --documents "First document body" --documents "Second document body"
+
+# Pull content from files via command substitution
+./target/release/rag-server-mcp add-documents \
+  --collection notes \
+  --ids file1 --ids file2 \
+  --documents "$(cat file1.txt)" --documents "$(cat file2.txt)"
+
+# Force re-index existing IDs (stages a new generation)
+./target/release/rag-server-mcp add-documents \
+  --collection notes \
+  --ids doc1 \
+  --documents "Updated content" \
+  --force
+```
+
+> **Tip:** `--force` stages a new generation and flips the active pointer. The previous generation stays in the DB — invisible to search, available via `rollback-document`. Without `--force`, an existing ID is skipped.
+
+### 🔄 Versioning & rollback (v2.9.0+)
+
+Every `--force` re-ingest creates a new *generation* of chunks for that document. The previous generation stays in the DB — invisible to search, available for rollback via a pointer flip. Useful when a chunk-size change, embedder swap, or chunker regression turns out worse than the previous version.
+
+```bash
+# Roll back the most-recent document to its previous generation
+./target/release/rag-server-mcp rollback-document \
+  --collection juridik \
+  --parent-id ~/dokument/lag.pdf
+
+# Roll back to a specific generation number
+./target/release/rag-server-mcp rollback-document \
+  --collection juridik \
+  --parent-id ~/dokument/lag.pdf \
+  --generation 2
+
+# Delete old generations beyond the retention window (per-document)
+./target/release/rag-server-mcp prune-generations \
+  --collection juridik \
+  --keep-last 2
+```
+
+> **Note:** the currently-active generation is always kept, even if it isn't in the top `keep_last` by generation number. After a rollback, pruning won't remove the version you just rolled back to.
 
 ### Query & search
 
@@ -551,7 +604,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.8.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v2.9.0`).                    |
 
 ### How to use the container
 
@@ -560,7 +613,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.8.0
+docker pull ghcr.io/bengtfrost/rag-server:v2.9.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -572,6 +625,73 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v2.9.0 — 2026-12-16
+
+Two features: visible expander failures at query time, and versioned indexing
+with staged cutover + rollback at ingest time. No new dependencies, no
+mandatory migration, no mandatory re-ingest. External feedback on the v2.8.0
+announcement motivated both changes.
+
+- **Expander fallback visibility (query time).** Previously, when query
+  expansion failed (HTTP 4xx, timeout, or network error), the fallback to
+  the original query was logged only at `debug!` and was invisible to
+  callers — indistinguishable from "no useful synonyms found". A permanent
+  misconfiguration (e.g. wrong `RAG_EXPAND_MODEL` on an ollama/vLLM setup)
+  silently degraded recall and added 3 s per broad query, observable only
+  via latency. v2.9.0:
+  - Expander failure now logs at `warn!` (visible at default `RUST_LOG`).
+  - `expand_query` returns `(String, ExpandOutcome)` where `ExpandOutcome`
+    distinguishes `Ok` from `Failed { reason }` — the reason is a short
+    diagnostic (`HTTP 400`, `timeout`, `connection refused`, or a truncated
+    server message).
+  - Query responses on the failure path are prefixed with
+    `⚠ Expander failed (<reason>): using fallback query`. Success-path
+    responses are byte-identical to v2.8.0 — no format change for the
+    common case.
+  - Failed queries are no longer cached. The cache key already differs
+    between success and failure (different `optimized_query`), but
+    caching a failure under the fallback-query key meant a subsequent
+    successful expander run would still serve the stale prefix from
+    cache for up to 5 min. Gate the cache insert on `ExpandOutcome::Ok`.
+
+- **Versioned indexing with staged cutover and rollback (ingest time).**
+  Previously, `--force` re-ingest deleted the old chunks and inserted the
+  new ones inside one transaction — atomic on failure (DB rollback), but
+  once committed there was no way to revert if the new chunks turned out
+  worse than the old ones (e.g. after a chunk-size change, embedder swap,
+  or a regression in the chunker). v2.9.0:
+  - New `docs.generation INTEGER DEFAULT 1` and `docs.active INTEGER
+    DEFAULT 1` columns (additive `ALTER TABLE` migration, no re-ingest,
+    no data migration; existing rows get gen 1 active 1).
+  - New chunk-ID format `{collection}:{parent}_g{generation}_ch{i}`.
+    Old pre-v2.9.0 IDs keep the `_ch{i}` shape and continue working —
+    the `active=1` filter doesn't care about ID shape.
+  - `insert_chunks` now stages the new generation with `active=0`,
+    runs a verification pass (`verify_generation_inner`: row-count match
+    between `docs` / `vectors` / `vectors_coarse`, NULL-embedding check),
+    and only then flips `active=1` on the new generation and `active=0`
+    on older ones. Verification failure rolls back the whole transaction
+    — old active chunks untouched.
+  - Search paths (`search_brute_force`, `search_with_rescore`,
+    `bm25_search`) all filter `WHERE d.active = 1`. `list_collections`
+    and `get_collection_stats` count active only (otherwise force-reingest
+    would double the reported chunk count).
+  - New CLI subcommands `rollback-document` and `prune-generations`
+    (with matching MCP tools). `rollback-document` flips `active` back
+    to the previous generation — a pointer flip, two UPDATEs, cheap and
+    reversible. `prune-generations` deletes old generations beyond a
+    per-collection `keep_last` retention window (the currently-active
+    generation is always kept, even after rollback).
+
+- **Unit tests.** Two new tests in `src/expander.rs`:
+  `expand_query_fallback_on_unreachable_url` and
+  `expand_query_no_expansion_needed`. Five new tests in `src/db.rs` for
+  the versioning path: `insert_creates_generation_1_for_new_doc`,
+  `force_reingest_preserves_old_generation`,
+  `rollback_flips_active_generation`, `prune_removes_old_generations`,
+  `search_returns_only_active_generation`. `cargo test` now runs **16
+  tests** (was 11 at v2.8.0, was 9 at v2.7.0).
 
 ### v2.8.0 — 2026-12-14
 

@@ -43,10 +43,11 @@ use tracing_subscriber::{EnvFilter, fmt};
 use crate::config::Config;
 use crate::db::Db;
 use crate::tools::{
-    CreateCollectionArgs, DeleteCollectionArgs, DeleteDocumentsArgs, EnableRescoreArgs,
-    IngestDirectoryArgs, IngestFileArgs, QueryArgs, call_tool, create_collection,
-    delete_collection, delete_documents, enable_rescore, ingest_directory, ingest_file,
-    list_collections, list_tools, query,
+    AddDocumentsArgs, CreateCollectionArgs, DeleteCollectionArgs, DeleteDocumentsArgs,
+    EnableRescoreArgs, IngestDirectoryArgs, IngestFileArgs, PruneGenerationsArgs, QueryArgs,
+    RollbackDocumentArgs, add_documents, call_tool, create_collection, delete_collection,
+    delete_documents, enable_rescore, ingest_directory, ingest_file, list_collections, list_tools,
+    prune_generations, query, rollback_document,
 };
 
 #[derive(Parser)]
@@ -66,6 +67,8 @@ enum Commands {
     IngestFile(IngestFileArgs),
     #[command(about = "Index all files in a directory")]
     IngestDirectory(IngestDirectoryArgs),
+    #[command(about = "Index raw text strings directly (no file on disk)")]
+    AddDocuments(AddDocumentsArgs),
     #[command(about = "Search a collection")]
     Query(QueryArgs),
     #[command(about = "List all collections")]
@@ -80,6 +83,10 @@ enum Commands {
     ClearCache,
     #[command(about = "Print the fully resolved configuration with source annotations")]
     Config,
+    #[command(about = "Roll back a document to a previous generation (v2.9.0+)")]
+    RollbackDocument(RollbackDocumentArgs),
+    #[command(about = "Prune old generations from a collection (v2.9.0+)")]
+    PruneGenerations(PruneGenerationsArgs),
 }
 
 #[tokio::main]
@@ -325,6 +332,10 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
             let result = ingest_directory::ingest_directory(&db, &cfg, &client, args).await?;
             println!("{result}");
         }
+        Commands::AddDocuments(args) => {
+            let result = add_documents::add_documents(&db, &cfg, &client, args).await?;
+            println!("{result}");
+        }
         Commands::Query(args) => {
             let result = query::query(&db, &cfg, &client, args).await?;
             println!("{result}");
@@ -356,6 +367,14 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
         // `Config` was handled by the early-return above. This arm is
         // unreachable but must exist to keep the match exhaustive.
         Commands::Config => unreachable!("Commands::Config handled by early return"),
+        Commands::RollbackDocument(args) => {
+            let result = rollback_document::rollback_document(&db, args).await?;
+            println!("{result}");
+        }
+        Commands::PruneGenerations(args) => {
+            let result = prune_generations::prune_generations(&db, args).await?;
+            println!("{result}");
+        }
     }
     Ok(())
 }

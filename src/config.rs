@@ -530,3 +530,37 @@ const fn vec0_extension_filename() -> &'static str {
         "vec0.so"
     }
 }
+
+#[cfg(test)]
+impl Config {
+    /// Test-only `Config` with all fields populated and no dependence on
+    /// env vars. `expand_url` points at an unreachable port so expander
+    /// tests don't need a running server. Construct via `mut cfg =
+    /// Config::test_default(); cfg.field = override;` in tests.
+    pub fn test_default() -> Self {
+        Self {
+            db_path: ":memory:".to_string(),
+            tokenizer_path: "/nonexistent".to_string(),
+            vec0_extension_path: "vec0".to_string(),
+            embed_url: "http://127.0.0.1:1/v1/embeddings".to_string(),
+            rerank_url: "http://127.0.0.1:1/rerank".to_string(),
+            expand_url: "http://127.0.0.1:1/not-here".to_string(),
+            expand_model: "test".to_string(),
+            embed_model: "test".to_string(),
+            rerank_model: "test".to_string(),
+            chunk_size: 512,
+            chunk_overlap: 75,
+            embed_batch_size: 8,
+            rerank_candidates: 5,
+            timeout_secs: 1,
+            expand_timeout_secs: 1,
+            rerank_min_score: 0.3,
+            max_concurrent_files: 4,
+            max_concurrent_requests: None,
+            rerank_min_candidates: None,
+            embed_max_retries: 0,
+            rescore_oversample: 8,
+            expand_auth_token: None,
+        }
+    }
+}
