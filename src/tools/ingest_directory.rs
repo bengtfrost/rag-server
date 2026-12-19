@@ -150,8 +150,19 @@ pub async fn ingest_directory(
         .par_iter()
         .map(|fp| {
             let display_name = relative_display(root, fp);
-            let abs = std::path::absolute(fp).unwrap_or_else(|_| Path::new(fp).to_path_buf());
-            let doc_id = abs.to_string_lossy().to_lowercase();
+            // v3.0: doc_id is the path **relative to the ingest root**, not the
+            // absolute path. Previously:
+            //   let abs = std::path::absolute(fp)...;
+            //   let doc_id = abs.to_string_lossy().to_lowercase();
+            // That leaked the machine-specific absolute path into the DB and broke
+            // under directory moves. Re-ingest existing collections to pick up the
+            // new IDs; old docs remain with absolute-path IDs (see CHANGELOG).
+            //
+            // `display_name` is already relative to the walk root (see
+            // `relative_display`), stable across directory moves, and portable
+            // across machines. Case is preserved (no `.to_lowercase()`) so
+            // case-sensitive filesystems don't collide `Foo.txt` and `foo.txt`.
+            let doc_id = display_name.clone();
 
             match extract_text_from_file(fp, Some(&args.encoding)) {
                 Ok(text) => match chunk_text_exact(

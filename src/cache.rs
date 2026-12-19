@@ -9,6 +9,14 @@
 //!    read path and short-critical-section for the write path.
 //!  - Expiry and LRU eviction both use `remove_if` so a concurrent
 //!    re-insert of the same key cannot be silently dropped.
+//!
+//! v3.0: the key is a structured [`CacheKey`] rather than a
+//! colon-delimited string. The old `format!("{coll}:{q}:...")` scheme
+//! could collide when `collection` or `query` contained `:` (e.g.
+//! collection `"a:b"` + query `"c"` vs. collection `"a"` + query
+//! `"b:c"` produced identical keys). `rescore_oversample` is also
+//! included — it affects retrieval, and was previously missing from the
+//! key (safe while config was parsed once, but a latent trap).
 
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -19,21 +27,61 @@ use std::time::{Duration, Instant};
 const MAX_CACHE_SIZE: usize = 1000;
 const DEFAULT_TTL_SECS: u64 = 300;
 
-/// Process-wide query cache. TTL 300s, capacity 1000.
-///
-/// This is the one every call site should use:
-///
-/// ```ignore
-/// if let Some(hit) = crate::cache::QUERY_CACHE.get(&key) {
-///     return Ok(hit);
-/// }
-/// // … compute …
-/// crate::cache::QUERY_CACHE.insert(key, results);
-/// ```
 pub static QUERY_CACHE: LazyLock<QueryCache> = LazyLock::new(QueryCache::default);
 
+/// Structured cache key. `f64` weights are stored as `to_bits()` so
+/// `Hash + Eq` work; identical f64s have identical bit patterns, and the
+/// weights are never NaN.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct CacheKey {
+    pub collection: String,
+    pub query: String,
+    pub hybrid: bool,
+    pub vector_weight_bits: u64,
+    pub bm25_weight_bits: u64,
+    pub rerank_candidates: usize,
+    pub rescore_oversample: usize,
+    pub embed_model: String,
+}
+
+impl CacheKey {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        collection: &str,
+        query: &str,
+        hybrid: bool,
+        vector_weight: f64,
+        bm25_weight: f64,
+        rerank_candidates: usize,
+        rescore_oversample: usize,
+        embed_model: &str,
+    ) -> Self {
+        Self {
+            collection: collection.to_string(),
+            query: query.to_string(),
+            hybrid,
+            vector_weight_bits: vector_weight.to_bits(),
+            bm25_weight_bits: bm25_weight.to_bits(),
+            rerank_candidates,
+            rescore_oversample,
+            embed_model: embed_model.to_string(),
+        }
+    }
+}
+
+/// Value stored in the cache. `chunk_ids` are the pre-rerank candidate
+/// IDs (the reranker still runs on every query — only the embedding +
+/// DB search are skipped on a hit). `optimized_query` is the query the
+/// expander produced when the entry was created; it is reused for
+/// reranking on a hit so the reranker sees the same query text as it
+/// did on the miss (no semantic drift between hit and miss).
+pub struct CachedQueryResult {
+    pub chunk_ids: Vec<String>,
+    pub optimized_query: String,
+}
+
 pub struct QueryCache {
-    inner: DashMap<String, CachedEntry>,
+    inner: DashMap<CacheKey, CachedEntry>,
     ttl: Duration,
     start: Instant,
     max_size: usize,
@@ -43,13 +91,13 @@ pub struct QueryCache {
 }
 
 struct CachedEntry {
-    results: Arc<Vec<String>>,
+    results: Arc<CachedQueryResult>,
     created_at: Instant,
     last_accessed_ms: AtomicU64,
 }
 
 impl CachedEntry {
-    fn new(results: Vec<String>, now_ms: u64) -> Self {
+    fn new(results: CachedQueryResult, now_ms: u64) -> Self {
         Self {
             results: Arc::new(results),
             created_at: Instant::now(),
@@ -92,12 +140,8 @@ impl QueryCache {
     }
 
     /// Look up `key`. Returns `None` on miss or expired entry.
-    ///
-    /// Note the return type is `Arc<Vec<String>>` — cloning it is O(1)
-    /// and lets the caller hold the results across a lock boundary
-    /// without copying the `Vec`.
     #[inline]
-    pub fn get(&self, key: &str) -> Option<Arc<Vec<String>>> {
+    pub fn get(&self, key: &CacheKey) -> Option<Arc<CachedQueryResult>> {
         let Some(entry) = self.inner.get(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -105,8 +149,6 @@ impl QueryCache {
 
         if entry.is_expired(self.ttl) {
             drop(entry);
-            // Only remove if the entry we just observed is *still* the
-            // expired one — a concurrent insert of the same key must win.
             self.inner.remove_if(key, |_, e| e.is_expired(self.ttl));
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -122,30 +164,34 @@ impl QueryCache {
     }
 
     #[inline]
-    pub fn insert(&self, key: String, results: Vec<String>) {
+    pub fn insert(&self, key: CacheKey, results: CachedQueryResult) {
         if self.max_size == 0 {
             return;
         }
         let now = self.now_ms();
-        // Insert first, trim after — two concurrent inserts can no longer
-        // both observe `len == max_size` and both evict, overshooting the cap.
         self.inner.insert(key, CachedEntry::new(results, now));
-        if self.inner.len() > self.max_size {
-            self.evict_one();
+        // Loop: concurrent inserts can briefly exceed max_size by more
+        // than one, so a single eviction may not be enough to bring us
+        // back under the cap.
+        while self.inner.len() > self.max_size {
+            if !self.evict_one() {
+                break;
+            }
         }
     }
 
-    /// Drop expired entries in bulk; if none were expired, evict the single
-    /// least-recently-used entry.
+    /// Drop expired entries in bulk; if none were expired, evict the
+    /// single least-recently-used entry. Returns `true` if anything was
+    /// removed (so the caller's `while len > max` loop terminates).
     #[cold]
-    fn evict_one(&self) {
+    fn evict_one(&self) -> bool {
         let before = self.inner.len();
         self.inner.retain(|_, e| !e.is_expired(self.ttl));
         if self.inner.len() < before {
-            return;
+            return true;
         }
 
-        let mut oldest: Option<(String, u64)> = None;
+        let mut oldest: Option<(CacheKey, u64)> = None;
         for entry in &self.inner {
             let ts = entry.last_accessed_ms.load(Ordering::Relaxed);
             if oldest.as_ref().is_none_or(|(_, t)| ts < *t) {
@@ -153,14 +199,17 @@ impl QueryCache {
             }
         }
 
-        let Some((key, ts)) = oldest else { return };
-        // Re-check the timestamp so we never drop an entry that was touched
-        // between the LRU scan and this call.
+        let Some((key, ts)) = oldest else {
+            return false;
+        };
         let removed = self.inner.remove_if(&key, |_, e| {
             e.last_accessed_ms.load(Ordering::Relaxed) == ts
         });
         if removed.is_some() {
             self.evictions.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
         }
     }
 
@@ -183,5 +232,179 @@ impl QueryCache {
             self.misses.load(Ordering::Relaxed),
             self.evictions.load(Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    fn key(q: &str) -> CacheKey {
+        CacheKey::new("c", q, false, 0.7, 0.3, 15, 8, "test")
+    }
+
+    fn result(text: &str) -> CachedQueryResult {
+        CachedQueryResult {
+            chunk_ids: vec![text.to_string()],
+            optimized_query: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn insert_then_get() {
+        let cache = QueryCache::new(60);
+        cache.insert(key("q1"), result("r1"));
+        let got = cache.get(&key("q1")).expect("should be a hit");
+        assert_eq!(got.chunk_ids, vec!["r1".to_string()]);
+        assert_eq!(got.optimized_query, "r1");
+    }
+
+    #[test]
+    fn miss_on_unknown_key() {
+        let cache = QueryCache::new(60);
+        assert!(cache.get(&key("never")).is_none());
+        assert_eq!(cache.stats(), (0, 1, 0));
+    }
+
+    #[test]
+    fn distinct_queries_do_not_collide() {
+        // Regression for the old `format!("{coll}:{q}:...")` key:
+        // collection "a:b" + query "c" vs. collection "a" + query "b:c"
+        // used to produce identical keys. They must not collide now.
+        let cache = QueryCache::new(60);
+        let k1 = CacheKey::new("a:b", "c", false, 0.7, 0.3, 15, 8, "m");
+        let k2 = CacheKey::new("a", "b:c", false, 0.7, 0.3, 15, 8, "m");
+        cache.insert(k1, result("r1"));
+        cache.insert(k2, result("r2"));
+        assert_eq!(
+            cache
+                .get(&CacheKey::new("a:b", "c", false, 0.7, 0.3, 15, 8, "m"))
+                .unwrap()
+                .chunk_ids,
+            vec!["r1"]
+        );
+        assert_eq!(
+            cache
+                .get(&CacheKey::new("a", "b:c", false, 0.7, 0.3, 15, 8, "m"))
+                .unwrap()
+                .chunk_ids,
+            vec!["r2"]
+        );
+    }
+
+    #[test]
+    fn rescore_oversample_isolates_entries() {
+        let cache = QueryCache::new(60);
+        cache.insert(
+            CacheKey::new("c", "q", false, 0.7, 0.3, 15, 8, "m"),
+            result("r8"),
+        );
+        cache.insert(
+            CacheKey::new("c", "q", false, 0.7, 0.3, 15, 4, "m"),
+            result("r4"),
+        );
+        assert_eq!(
+            cache
+                .get(&CacheKey::new("c", "q", false, 0.7, 0.3, 15, 8, "m"))
+                .unwrap()
+                .chunk_ids,
+            vec!["r8"]
+        );
+        assert_eq!(
+            cache
+                .get(&CacheKey::new("c", "q", false, 0.7, 0.3, 15, 4, "m"))
+                .unwrap()
+                .chunk_ids,
+            vec!["r4"]
+        );
+    }
+
+    #[test]
+    fn embed_model_isolates_entries() {
+        let cache = QueryCache::new(60);
+        cache.insert(
+            CacheKey::new("c", "q", false, 0.7, 0.3, 15, 8, "bge"),
+            result("bge"),
+        );
+        cache.insert(
+            CacheKey::new("c", "q", false, 0.7, 0.3, 15, 8, "e5"),
+            result("e5"),
+        );
+        assert_eq!(
+            cache
+                .get(&CacheKey::new("c", "q", false, 0.7, 0.3, 15, 8, "bge"))
+                .unwrap()
+                .chunk_ids,
+            vec!["bge"]
+        );
+        assert_eq!(
+            cache
+                .get(&CacheKey::new("c", "q", false, 0.7, 0.3, 15, 8, "e5"))
+                .unwrap()
+                .chunk_ids,
+            vec!["e5"]
+        );
+    }
+
+    #[test]
+    fn ttl_expiry() {
+        let cache = QueryCache::new(0);
+        cache.insert(key("q"), result("r"));
+        assert!(cache.get(&key("q")).is_none(), "0s TTL expires immediately");
+    }
+
+    #[test]
+    fn clear_removes_everything() {
+        let cache = QueryCache::new(60);
+        cache.insert(key("a"), result("1"));
+        cache.insert(key("b"), result("2"));
+        assert_eq!(cache.len(), 2);
+        cache.clear();
+        assert!(cache.is_empty());
+        cache.insert(key("c"), result("3"));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn eviction_keeps_size_bounded() {
+        let cache = QueryCache::with_capacity(60, 3);
+        for i in 0..10 {
+            cache.insert(key(&format!("q{i}")), result(&format!("r{i}")));
+        }
+        assert!(cache.len() <= 3, "len={} should be <= 3", cache.len());
+    }
+
+    #[test]
+    fn stats_accumulate() {
+        let cache = QueryCache::new(60);
+        cache.insert(key("q"), result("r"));
+        let _ = cache.get(&key("q"));
+        let _ = cache.get(&key("missing"));
+        let (hits, misses, _) = cache.stats();
+        assert_eq!(hits, 1);
+        assert_eq!(misses, 1);
+    }
+
+    #[test]
+    fn concurrent_access_does_not_corrupt() {
+        let cache = Arc::new(QueryCache::new(60));
+        let handles: Vec<_> = (0..10)
+            .map(|i| {
+                let cache = Arc::clone(&cache);
+                thread::spawn(move || {
+                    for j in 0..20 {
+                        let k = key(&format!("q{i}-{j}"));
+                        cache.insert(k.clone(), result(&format!("r{i}-{j}")));
+                        let _ = cache.get(&k);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // 200 unique keys inserted, capacity 1000.
+        assert!(cache.len() <= 200);
     }
 }

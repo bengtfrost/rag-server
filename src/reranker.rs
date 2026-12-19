@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::embedder::post_with_retry;
 use reqwest::Client;
 use serde_json::json;
 use tracing::debug;
@@ -15,7 +16,9 @@ pub async fn rerank(
         return Ok(Vec::new());
     }
 
-    let min_candidates = cfg.rerank_min_candidates.unwrap_or(3);
+    // v3.0: `rerank_min_candidates` is now `usize` (non-optional), with
+    // the default applied in `Config::from_env`. No `unwrap_or(3)` here.
+    let min_candidates = cfg.rerank_min_candidates;
     if documents.len() <= min_candidates {
         debug!(
             "Skipping reranking: only {} candidates (threshold: {})",
@@ -38,13 +41,17 @@ pub async fn rerank(
         "documents": documents,
     });
 
-    let resp = client
-        .post(rerank_url)
-        .json(&payload)
-        .timeout(std::time::Duration::from_secs(cfg.timeout_secs))
-        .send()
-        .await?
-        .error_for_status()?;
+    // v3.0: retry transient failures the same way the embedder does.
+    // Previously the reranker did a single `send()` — one 5xx and the
+    // whole query failed.
+    let resp = post_with_retry(
+        client,
+        rerank_url,
+        &payload,
+        cfg.timeout_secs,
+        cfg.embed_max_retries,
+    )
+    .await?;
 
     let data: serde_json::Value = resp.json().await?;
     let results = data["results"]
@@ -63,6 +70,9 @@ pub async fn rerank(
     }
 
     indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // `>` — a score exactly equal to `rerank_min_score` is dropped. The
+    // default of 0.3 corresponds to "clear relevance" for BGE sigmoid
+    // outputs; treating equality as "not enough" is intentional.
     let filtered: Vec<(usize, f64)> = indexed
         .into_iter()
         .filter(|(_, score)| *score > cfg.rerank_min_score)

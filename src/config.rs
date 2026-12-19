@@ -63,8 +63,16 @@ pub struct Config {
     pub rerank_min_score: f64,
     pub max_concurrent_files: usize,
 
-    pub max_concurrent_requests: Option<usize>,
-    pub rerank_min_candidates: Option<usize>,
+    // v3.0: these are `usize` (non-optional). `from_env` always
+    // populates them; the old `unwrap_or(2)` / `unwrap_or(3)` in
+    // embedder.rs / reranker.rs are gone.
+    pub max_concurrent_requests: usize,
+    pub rerank_min_candidates: usize,
+
+    /// `reqwest::Client::pool_max_idle_per_host`. Compiled default: 10.
+    pub http_pool_max_idle_per_host: usize,
+    /// `reqwest::Client::pool_idle_timeout`. Compiled default: 30s.
+    pub http_pool_idle_timeout_secs: u64,
 
     /// Number of retry attempts for failed embedding HTTP requests
     /// (5xx / 429 / network). 0 = no retries. Capped wait per attempt
@@ -118,11 +126,13 @@ impl Config {
             rerank_min_score: env_parse("RAG_RERANK_MIN_SCORE", 0.3),
             max_concurrent_files: env_parse("RAG_MAX_CONCURRENT_FILES", 4),
 
-            max_concurrent_requests: env_parse_opt("RAG_MAX_CONCURRENT_REQUESTS"),
-            rerank_min_candidates: env_parse_opt("RAG_RERANK_MIN_CANDIDATES"),
+            max_concurrent_requests: env_parse("RAG_MAX_CONCURRENT_REQUESTS", 2),
+            rerank_min_candidates: env_parse("RAG_RERANK_MIN_CANDIDATES", 3),
             embed_max_retries: env_parse("RAG_EMBED_MAX_RETRIES", 3),
             rescore_oversample: env_parse("RAG_RESCORE_OVERSAMPLE", 8),
             expand_auth_token: env_nonempty("RAG_EXPAND_AUTH_TOKEN"),
+            http_pool_max_idle_per_host: env_parse("RAG_HTTP_POOL_MAX_IDLE_PER_HOST", 10),
+            http_pool_idle_timeout_secs: env_parse("RAG_HTTP_POOL_IDLE_TIMEOUT_SECS", 30),
         };
 
         info!(
@@ -175,7 +185,6 @@ impl Config {
         let src = |var: &str| if env_set(var) { "env" } else { "default" };
 
         let fmt_line = |k: &str, v: &str, s: &str| format!("  {k:<28} = {v:<60} [{s}]");
-        let opt_disp = |v: Option<usize>| v.map_or_else(|| "-".to_string(), |n| n.to_string());
         let tok_disp = |v: &Option<String>| {
             if v.is_some() {
                 "<set>".to_string()
@@ -186,6 +195,19 @@ impl Config {
 
         let mut lines: Vec<String> = Vec::new();
         lines.push("Resolved configuration:".to_string());
+
+        lines.push(String::new());
+        lines.push("[HTTP pool]".to_string());
+        lines.push(fmt_line(
+            "max_idle_per_host",
+            &self.http_pool_max_idle_per_host.to_string(),
+            src("RAG_HTTP_POOL_MAX_IDLE_PER_HOST"),
+        ));
+        lines.push(fmt_line(
+            "idle_timeout_secs",
+            &self.http_pool_idle_timeout_secs.to_string(),
+            src("RAG_HTTP_POOL_IDLE_TIMEOUT_SECS"),
+        ));
 
         lines.push(String::new());
         lines.push("[Embed]".to_string());
@@ -217,7 +239,7 @@ impl Config {
         ));
         lines.push(fmt_line(
             "min_candidates",
-            &opt_disp(self.rerank_min_candidates),
+            &self.max_concurrent_requests.to_string(),
             src("RAG_RERANK_MIN_CANDIDATES"),
         ));
 
@@ -275,7 +297,7 @@ impl Config {
         ));
         lines.push(fmt_line(
             "max_concurrent_requests",
-            &opt_disp(self.max_concurrent_requests),
+            &self.max_concurrent_requests.to_string(),
             src("RAG_MAX_CONCURRENT_REQUESTS"),
         ));
 
@@ -315,14 +337,14 @@ impl Config {
         if self.expand_timeout_secs == 0 {
             bail!("RAG_EXPAND_TIMEOUT_SECS must be > 0 (got 0)");
         }
-        // `buffered(0)` yields an empty stream in futures, so a zero here
-        // silently produces zero embeddings and then fails much later with
-        // a chunks/embeddings length-mismatch error. Catch it at startup.
-        if matches!(self.max_concurrent_requests, Some(0)) {
-            bail!("RAG_MAX_CONCURRENT_REQUESTS must be > 0 when set (got 0)");
+
+        // v3.0: these were Option<usize>. Now plain usize with a default of
+        // 2/3 — so 0 is always a "user explicitly set 0" case, not "unset".
+        if self.max_concurrent_requests == 0 {
+            bail!("RAG_MAX_CONCURRENT_REQUESTS must be > 0 (got 0)");
         }
-        if matches!(self.rerank_min_candidates, Some(0)) {
-            bail!("RAG_RERANK_MIN_CANDIDATES must be > 0 when set (got 0)");
+        if self.rerank_min_candidates == 0 {
+            bail!("RAG_RERANK_MIN_CANDIDATES must be > 0 (got 0)");
         }
         // 0 would make the coarse pass return 0 candidates (`k * 0`), so
         // every rescored query would come back empty. Hard-fail at startup.
@@ -410,24 +432,6 @@ where
             }
         }
         Err(_) => default,
-    }
-}
-
-/// Parse an optional env var. Missing → `None`. Invalid → `None` + `warn!`.
-fn env_parse_opt<T>(var: &str) -> Option<T>
-where
-    T: std::str::FromStr,
-{
-    match env::var(var) {
-        Ok(s) => {
-            if let Ok(v) = s.parse::<T>() {
-                Some(v)
-            } else {
-                warn!(var, value = %s, "Invalid env value; treating as unset");
-                None
-            }
-        }
-        Err(_) => None,
     }
 }
 
@@ -556,11 +560,13 @@ impl Config {
             expand_timeout_secs: 1,
             rerank_min_score: 0.3,
             max_concurrent_files: 4,
-            max_concurrent_requests: None,
-            rerank_min_candidates: None,
+            max_concurrent_requests: 2,
+            rerank_min_candidates: 3,
             embed_max_retries: 0,
             rescore_oversample: 8,
             expand_auth_token: None,
+            http_pool_max_idle_per_host: 10,
+            http_pool_idle_timeout_secs: 30,
         }
     }
 }

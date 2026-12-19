@@ -446,9 +446,12 @@ impl Db {
     }
 
     pub fn delete_documents(&self, collection: &str, doc_ids: &[String]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         for doc_id in doc_ids {
-            delete_doc_chunks(&self.conn, collection, doc_id)?;
+            // `tx` derefs to `Connection`, so `&tx` coerces to `&Connection`.
+            delete_doc_chunks(&tx, collection, doc_id)?;
         }
+        tx.commit()?;
         QUERY_CACHE.clear();
         Ok(())
     }
@@ -738,11 +741,25 @@ impl Db {
         }
 
         if rescore_enabled {
+            let coarse_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM vectors_coarse vc
+         JOIN docs d ON vc.id = d.id
+         WHERE d.collection = ? AND d.parent_id = ? AND d.generation = ?",
+                params![collection, parent_id, generation],
+                |r| r.get(0),
+            )?;
+            if coarse_count as usize != expected_chunks {
+                anyhow::bail!(
+                    "staged generation coarse vectors count mismatch: \
+             got {coarse_count}, expected {expected_chunks}"
+                );
+            }
+
             let coarse_null: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM vectors_coarse vc
-                 JOIN docs d ON vc.id = d.id
-                 WHERE d.collection = ? AND d.parent_id = ? AND d.generation = ?
-                   AND vc.embedding IS NULL",
+         JOIN docs d ON vc.id = d.id
+         WHERE d.collection = ? AND d.parent_id = ? AND d.generation = ?
+           AND vc.embedding IS NULL",
                 params![collection, parent_id, generation],
                 |r| r.get(0),
             )?;
@@ -1518,5 +1535,47 @@ mod rescore_tests {
             vec![1, 3],
             "gen 1 (active) and gen 3 (most recent) kept"
         );
+    }
+
+    #[cfg(test)]
+    mod to_similarity_tests {
+        use super::to_similarity;
+
+        #[test]
+        fn empty_input_returns_empty() {
+            let empty: Vec<(String, f64)> = vec![];
+            assert_eq!(to_similarity(&empty).len(), 0);
+        }
+
+        #[test]
+        fn range_zero_all_perfect() {
+            // All-identical raw scores → every item gets similarity 1.0.
+            let s = vec![
+                ("a".to_string(), 0.5),
+                ("b".to_string(), 0.5),
+                ("c".to_string(), 0.5),
+            ];
+            let out = to_similarity(&s);
+            assert!(out.iter().all(|(_, sim)| (*sim - 1.0).abs() < 1e-9));
+        }
+
+        #[test]
+        fn negative_raw_scores_are_handled() {
+            // Vector cosine distances can be negative (anti-aligned vectors).
+            // The min-max normalization must still put the *best* (min) at 1.0.
+            let s = vec![
+                ("a".to_string(), -0.8),
+                ("b".to_string(), -0.2),
+                ("c".to_string(), 0.4),
+            ];
+            let out = to_similarity(&s);
+            let by_id = |id: &str| out.iter().find(|(k, _)| k == id).unwrap().1;
+            // min = -0.8 → best → 1.0
+            assert!((by_id("a") - 1.0).abs() < 1e-9);
+            // max = 0.4 → worst → 0.0
+            assert!(by_id("c").abs() < 1e-9);
+            // b is in the middle: (0.4 - (-0.2)) / 1.2 = 0.5
+            assert!((by_id("b") - 0.5).abs() < 1e-9);
+        }
     }
 }

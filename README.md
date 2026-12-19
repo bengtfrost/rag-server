@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v2.9.0
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.0.0
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -62,7 +62,7 @@ graph TD
 - **Reranker (:11436 / :11437):** Cross-encoder models for precision reranking (BGE for Swedish, Mxbai for English).
 - **SQLite-Vec + FTS5:** Vector search + BM25 keyword search in the same database.
 - **Coarse int8 index (opt-in):** Collections created with `--rescore` (or opted in later via `enable-rescore`) maintain a `vectors_coarse` table and route queries through two-stage coarse-KNN + exact-rescore. The coarse copy is int8-quantised f32 — roughly 1/32 the storage of the exact vectors — and the fork's own benchmarks report ~24× retrieval speedup.
-- **Query Cache:** In-memory LRU cache with 5-minute TTL.
+- **Query Cache:** In-memory LRU cache with 5-minute TTL. Keyed on the full query tuple (collection, raw query, hybrid flag, weights, rerank candidates, rescore oversample, embed model). Since v3.0.0 a cache hit skips **both** the query expander and the embedder — only the reranker still runs.
 - **Agentgateway (:4000):** Optional HTTP proxy; **not required** for the RAG server to function.
 
 ---
@@ -171,6 +171,35 @@ sqlite3 ~/.config/rag-server/vectors.db \
    SELECT rowid, id, collection, text FROM docs;"
 ```
 
+### 5. Migrate from v2.9.x to v3.0.0 (doc_id change)
+
+v3.0.0 changed how `ingest-directory` derives `doc_id` — from the
+**absolute path** to the path **relative to `--directory-path`**
+(case-preserved). Existing collections still hold their old
+absolute-path docs; they remain searchable but are not touched by new
+ingests. To migrate a collection to the new scheme:
+
+```bash
+# 1. Note the collection's current state (optional)
+./target/release/rag-server-mcp list-collections
+
+# 2. Delete and re-ingest
+./target/release/rag-server-mcp delete-collection --name <collection>
+./target/release/rag-server-mcp create-collection --name <collection>
+./target/release/rag-server-mcp ingest-directory \
+  --collection <collection> \
+  --directory-path <path> \
+  --extensions <exts>
+```
+
+Re-ingesting **without** deleting leaves both copies — the old
+absolute-path doc is orphaned (not deleted), so search returns
+duplicates until you `delete-documents` the old ids or re-ingest
+cleanly.
+
+`ingest-file` and `add-documents` are unaffected by the change —
+their `doc_id` is user-controlled (see the CLI sections for details).
+
 ---
 
 ## ⚙️ Configuration
@@ -226,6 +255,7 @@ $EDITOR ~/.config/rag-server/env
 | `RAG_RERANK_URL`              | `http://localhost:11436/rerank`                                                                         | HTTP endpoint for reranker server.                                                                                                          |
 | `RAG_RERANK_MODEL`            | `bge-reranker-v2-m3`                                                                                    | Model name sent to the reranker.                                                                                                            |
 | `RAG_EXPAND_URL`              | `http://localhost:4000/v1/chat/completions`                                                             | OpenAI-compatible endpoint for query expansion.                                                                                             |
+| `RAG_EXPAND_MODEL`            | `local-llama-server`                                                                                    | Model name sent to the expander.                                                                                                            |
 | `RAG_EXPAND_AUTH_TOKEN`       | _(unset → no `Authorization` header)_                                                                   | Bearer token for the expander endpoint.                                                                                                     |
 | `RAG_TIMEOUT_SECS`            | `14400`                                                                                                 | HTTP request timeout for embed / rerank calls.                                                                                              |
 | `RAG_EXPAND_TIMEOUT_SECS`     | `3`                                                                                                     | Per-request timeout for the query-expander endpoint. Must be > 0.                                                                           |
@@ -235,9 +265,12 @@ $EDITOR ~/.config/rag-server/env
 | `RAG_RERANK_K`                | `15`                                                                                                    | Number of ANN candidates retrieved before reranking.                                                                                        |
 | `RAG_RERANK_MIN_SCORE`        | `0.3`                                                                                                   | Minimum relevance score to keep.                                                                                                            |
 | `RAG_MAX_CONCURRENT_FILES`    | `4`                                                                                                     | Parallelism when ingesting directories.                                                                                                     |
-| `RAG_MAX_CONCURRENT_REQUESTS` | `2`                                                                                                     | Max parallel HTTP requests for embeddings. Must be > 0 if set.                                                                              |
-| `RAG_RERANK_MIN_CANDIDATES`   | `3`                                                                                                     | Skip reranking if fewer candidates (adaptive). Must be > 0 if set.                                                                          |
+| `RAG_MAX_CONCURRENT_REQUESTS` | `2`                                                                                                     | Max parallel HTTP requests for embeddings. Must be > 0.                                                                                     |
+| `RAG_RERANK_MIN_CANDIDATES`   | `3`                                                                                                     | Skip reranking if fewer candidates (adaptive). Must be > 0.                                                                                 |
+| `RAG_EMBED_MAX_RETRIES`       | `3`                                                                                                     | Retry attempts for failed embed / rerank HTTP requests (5xx / 429 / network). 0 = no retries.                                               |
 | `RAG_RESCORE_OVERSAMPLE`      | `8`                                                                                                     | Shortlist multiplier for per-collection int8 rescore (v2.6.0+). Only consulted for collections with rescore enabled. Coarse pass returns `top_k * RAG_RESCORE_OVERSAMPLE` candidates, then exact f32 rescore keeps `top_k`. Must be > 0. |
+| `RAG_HTTP_POOL_MAX_IDLE_PER_HOST` | `10`                                                                                                | `reqwest` idle-connection pool size per host.                                                                                               |
+| `RAG_HTTP_POOL_IDLE_TIMEOUT_SECS` | `30`                                                                                                | `reqwest` idle-connection timeout, in seconds.                                                                                              |
 | `RUST_LOG`                    | `rag_server_mcp=debug,info`                                                                             | `tracing` filter. Set to `info`, `debug`, `trace`, or a per-target filter.                                                                  |
 
 ### Path resolution
@@ -304,7 +337,7 @@ extensions:
 - `create_collection` — Initializes a new knowledge base (e.g. `juridik` or `rust-src`). Pass `rescore: true` to opt the collection into int8 rescore from the start.
 - `enable_rescore` — Opt an existing collection into int8 rescore and build its coarse int8 index. Idempotent. New in v2.6.0.
 - `ingest_file` — Chunks, tokenizes, and indexes a file via the iGPU.
-- `ingest_directory` — Bulk-ingests all matching files in a directory with parallel processing.
+- `ingest_directory` — Bulk-ingests all matching files in a directory with parallel processing. Pass `no_recursive: true` to limit the walk to the top level (matches the CLI `--no-recursive` flag; added to the MCP schema in v3.0.0).
 - `add_documents` — Indexes raw text strings directly. Set force: true to stage a new generation for already-indexed IDs; roll back via rollback_document.
 - `query` — Hybrid semantic + BM25 keyword search with reranking. Uses the coarse + exact two-stage path on rescored collections automatically.
 - `list_collections` — Displays all local libraries, with chunk counts, chunk size, and rescore flag per collection.
@@ -340,6 +373,11 @@ The same binary acts as a full-featured command-line tool. Run without arguments
 ./target/release/rag-server-mcp list-collections
 ./target/release/rag-server-mcp delete-collection --name juridik
 
+# Delete specific documents from a collection (by doc_id)
+./target/release/rag-server-mcp delete-documents \
+  --collection notes \
+  --ids doc1 --ids doc2
+
 # Opt into int8 rescore at creation time (new in v2.6.0)
 ./target/release/rag-server-mcp create-collection --name juridik --rescore
 
@@ -374,6 +412,8 @@ Index a single file into a collection.
 ```
 
 > **Tip:** `--force` stages a new *generation* of chunks for that document and flips the active pointer. The previous generation stays in the DB — invisible to search, available via `rollback-document`. Without `--force` the ingest is a no-op if the document is already present.
+
+> **doc_id note (v3.0.0):** `ingest_file` uses whatever `--file-path` you pass (or an explicit `--document-id` if supplied) as the `doc_id` — verbatim, not canonicalised. `ingest_directory` (v3.0.0+) uses paths **relative to `--directory-path`**. If you ingest the same file through both tools, use consistent paths — otherwise you will get duplicate docs for the same file. To migrate a v2.9.x collection, `delete-collection` + re-ingest.
 
 ### 📚 Ingesting directories — `ingest-directory`
 
@@ -416,7 +456,7 @@ Directory indexing complete. 18 files · 42 chunks · collection: 'rag-server-mc
   ...
 ```
 
-> **Tip:** `ingest-directory` uses **absolute paths** as `doc_id`s, so files with the same basename in different directories do not collide. Re-run with `--force` after code changes to refresh the index. Under v2.9.0+ `--force` stages a new generation per file and flips the active pointer; the previous generation stays in the DB — invisible to search, available via `rollback-document`.
+> **Tip:** `ingest-directory` uses paths **relative to `--directory-path`** as `doc_id`s (v3.0.0+), so files with the same basename in different subdirectories do not collide *and* the DB is portable across machines and directory moves. Files indexed by v2.9.x and earlier retain their absolute-path `doc_id`; to migrate those, `delete-collection` + re-ingest. Re-run with `--force` after code changes to refresh the index. Under v2.9.0+ `--force` stages a new generation per file and flips the active pointer; the previous generation stays in the DB — invisible to search, available via `rollback-document`.
 
 ### 📝 Adding raw text — `add-documents`
 
@@ -495,6 +535,8 @@ Every `--force` re-ingest creates a new *generation* of chunks for that document
   --collection juridik --query "tolkningsregler" --hybrid --no-cache
 ```
 
+> **Cache behaviour (v3.0.0+):** a cache hit skips *both* the query expander (LLM call, 3 s default timeout) and the embedder (HTTP call to `RAG_EMBED_URL`). The reranker still runs — `top_k` and `--rerank-url` can vary per query and are not part of the cache key. Use `--no-cache` to force a fresh pipeline (useful for debugging or after the expander was fixed).
+
 ### Cache management
 
 The query cache lives inside the MCP server process. From a fresh CLI invocation there is no cache to clear — the `clear-cache` subcommand only prints an explanatory note. To actually clear a running server's cache, call the `clear_cache` **MCP tool** from Goose (or any MCP client).
@@ -504,7 +546,7 @@ The query cache lives inside the MCP server process. From a fresh CLI invocation
 ## 🏁 Performance Insights
 
 - **800 % speedup:** Indexing 700 project chunks dropped from 45+ min (CPU) to ~5 min (iGPU).
-- **Instant repeated queries:** LRU query cache serves identical queries instantly.
+- **Instant repeated queries:** LRU query cache serves identical queries instantly. Since v3.0.0 a cache hit skips the expander and embedder as well — only the reranker runs.
 - **Linguistic precision:** Handles Swedish legal nuances and complex Rust traits without semantic drift.
 - **Zero leakage:** 100 % of data remains on local silicon.
 - **Hybrid search recall:** BM25 + vector search significantly improves recall for both exact keywords and semantic concepts.
@@ -561,6 +603,14 @@ You set `RAG_CHUNK_OVERLAP` >= `RAG_CHUNK_SIZE`. Lower `RAG_CHUNK_OVERLAP`.
 
 Hard fail by design. `RAG_CHUNK_SIZE`, `RAG_BATCH_SIZE`, `RAG_TIMEOUT_SECS`, `RAG_EXPAND_TIMEOUT_SECS`, `RAG_MAX_CONCURRENT_REQUESTS`, `RAG_RERANK_MIN_CANDIDATES`, and `RAG_RESCORE_OVERSAMPLE` all bail at startup with a clear message if set to 0.
 
+### Duplicate results for one document after upgrading to v3.0.0
+
+The `doc_id` scheme for `ingest-directory` changed (see
+[Installation §5](#5-migrate-from-v29x-to-v300-doc_id-change)). Old
+absolute-path docs and new relative-path docs coexist. Fix:
+`delete-collection` + re-ingest, or `delete-documents` the old
+absolute-path ids.
+
 ### `no such function: vec_quantize_int8`
 
 You're on the pre-2.6 upstream asg017 binary. The opt-in rescore feature requires `vec_quantize_int8` and `vec_normalize`, which only ship in the PhotoStructure fork. Fix: re-run [Installation §1a](#1a-install-the-sqlite-vec-extension) to replace `resources/extensions/vec0.so`, then verify:
@@ -604,7 +654,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v2.9.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.0.0`).                    |
 
 ### How to use the container
 
@@ -613,7 +663,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v2.9.0
+docker pull ghcr.io/bengtfrost/rag-server:v3.0.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -626,243 +676,80 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 
 ## 📝 Changelog
 
-### v2.9.0 — 2026-12-16
+### v3.0.0 — 2026-12-19
 
-Two features: visible expander failures at query time, and versioned indexing
-with staged cutover + rollback at ingest time. No new dependencies, no
-mandatory migration, no mandatory re-ingest. External feedback on the v2.8.0
-announcement motivated both changes.
+A breaking-change release. The `doc_id` scheme for `ingest-directory`
+changed, `Config`'s `max_concurrent_requests` and `rerank_min_candidates`
+fields became non-optional, and the query cache key is now a struct.
 
-- **Expander fallback visibility (query time).** Previously, when query
-  expansion failed (HTTP 4xx, timeout, or network error), the fallback to
-  the original query was logged only at `debug!` and was invisible to
-  callers — indistinguishable from "no useful synonyms found". A permanent
-  misconfiguration (e.g. wrong `RAG_EXPAND_MODEL` on an ollama/vLLM setup)
-  silently degraded recall and added 3 s per broad query, observable only
-  via latency. v2.9.0:
-  - Expander failure now logs at `warn!` (visible at default `RUST_LOG`).
-  - `expand_query` returns `(String, ExpandOutcome)` where `ExpandOutcome`
-    distinguishes `Ok` from `Failed { reason }` — the reason is a short
-    diagnostic (`HTTP 400`, `timeout`, `connection refused`, or a truncated
-    server message).
-  - Query responses on the failure path are prefixed with
-    `⚠ Expander failed (<reason>): using fallback query`. Success-path
-    responses are byte-identical to v2.8.0 — no format change for the
-    common case.
-  - Failed queries are no longer cached. The cache key already differs
-    between success and failure (different `optimized_query`), but
-    caching a failure under the fallback-query key meant a subsequent
-    successful expander run would still serve the stale prefix from
-    cache for up to 5 min. Gate the cache insert on `ExpandOutcome::Ok`.
+**All 39 tests pass** (`cargo test`), and CI runs
+`cargo fmt --all --check` plus
+`cargo clippy --all-targets -- -W clippy::pedantic -A clippy::module_name_repetitions -D warnings`
+clean.
 
-- **Versioned indexing with staged cutover and rollback (ingest time).**
-  Previously, `--force` re-ingest deleted the old chunks and inserted the
-  new ones inside one transaction — atomic on failure (DB rollback), but
-  once committed there was no way to revert if the new chunks turned out
-  worse than the old ones (e.g. after a chunk-size change, embedder swap,
-  or a regression in the chunker). v2.9.0:
-  - New `docs.generation INTEGER DEFAULT 1` and `docs.active INTEGER
-    DEFAULT 1` columns (additive `ALTER TABLE` migration, no re-ingest,
-    no data migration; existing rows get gen 1 active 1).
-  - New chunk-ID format `{collection}:{parent}_g{generation}_ch{i}`.
-    Old pre-v2.9.0 IDs keep the `_ch{i}` shape and continue working —
-    the `active=1` filter doesn't care about ID shape.
-  - `insert_chunks` now stages the new generation with `active=0`,
-    runs a verification pass (`verify_generation_inner`: row-count match
-    between `docs` / `vectors` / `vectors_coarse`, NULL-embedding check),
-    and only then flips `active=1` on the new generation and `active=0`
-    on older ones. Verification failure rolls back the whole transaction
-    — old active chunks untouched.
-  - Search paths (`search_brute_force`, `search_with_rescore`,
-    `bm25_search`) all filter `WHERE d.active = 1`. `list_collections`
-    and `get_collection_stats` count active only (otherwise force-reingest
-    would double the reported chunk count).
-  - New CLI subcommands `rollback-document` and `prune-generations`
-    (with matching MCP tools). `rollback-document` flips `active` back
-    to the previous generation — a pointer flip, two UPDATEs, cheap and
-    reversible. `prune-generations` deletes old generations beyond a
-    per-collection `keep_last` retention window (the currently-active
-    generation is always kept, even after rollback).
+### Migration
 
-- **Unit tests.** Two new tests in `src/expander.rs`:
-  `expand_query_fallback_on_unreachable_url` and
-  `expand_query_no_expansion_needed`. Seven new tests in `src/db.rs`:
-  five for the versioning path (`insert_creates_generation_1_for_new_doc`,
-  `force_reingest_preserves_old_generation`,
-  `rollback_flips_active_generation`, `prune_removes_old_generations`,
-  `search_returns_only_active_generation`) plus two for the stats/prune
-  refinements found during the smoke test
-  (`total_stats_counts_all_generations`,
-  `prune_keeps_active_generation_even_after_rollback`). `cargo test`
-  now runs **18 tests** (was 9 at v2.8.0).
+- **`doc_id` for `ingest-directory` changed** from
+  `std::path::absolute(path).to_string_lossy().to_lowercase()` to the
+  file's path **relative to `--directory-path`**, case-preserved.
+  Existing collections still hold their old absolute-path docs; they
+  remain searchable but are not touched by new ingests. To migrate:
+  `delete-collection` + re-ingest. Re-ingesting without deleting
+  leaves both copies — the old absolute-path doc is orphaned, not
+  deleted. See [Installation §5](#5-migrate-from-v29x-to-v300-doc_id-change).
+- **`CacheKey` is now a structured type**, not a `:`-delimited string.
+  The cache is in-memory, so no migration is needed — a restart
+  clears it.
+- **`Config::max_concurrent_requests` and `Config::rerank_min_candidates`**
+  are now `usize`, not `Option<usize>`. `Config::from_env` always
+  populates them (defaults 2 / 3). `Config::describe()` shows the
+  effective value instead of `-` for unset.
 
-### v2.8.0 — 2026-12-14
+### Fixes
 
-Backend-agnostic documentation, `config` subcommand, and a CI-friendly
-config-dump tool. No breaking changes, no new dependencies.
+- **Query preview no longer panics on multibyte UTF-8.** The previous
+  `&q[..80]` slice panicked when byte 80 straddled a char boundary —
+  any non-ASCII query longer than 80 bytes crashed. Now truncated by
+  `char`.
+- **Cache key no longer collides on `:`** in collection names or
+  queries. `collection="a:b", query="c"` and `collection="a",
+  query="b:c"` produced identical keys before. `CacheKey` is a
+  struct now.
+- **Cache key now includes `rescore_oversample`** — it affects
+  retrieval (shortlist multiplier) and was previously missing.
+- **Cache hit now skips expansion + embedding.** The cache lookup
+  moved to before the embedding HTTP call, so repeat queries no
+  longer pay for `get_embeddings`. The cached `optimized_query` is
+  reused for reranking so hit/miss rerank with identical input.
+  Note: reranking still runs on every query (top_k and rerank_url can
+  vary per call), so a cache hit costs one HTTP call instead of three.
+- **Reranker now retries transient HTTP failures** the same way the
+  embedder does (5xx / 429 / network, exponential backoff). Shared
+  `post_with_retry` helper in `embedder.rs`.
+- **`Db::delete_documents` is transactional** — a mid-loop failure
+  no longer leaves a partial delete.
+- **`verify_generation_inner` checks `vectors_coarse` count** for
+  rescore-enabled collections (previously only checked NULL).
+- **MCP `ingest_directory` schema now includes `no_recursive`**,
+  matching the CLI `--no-recursive` flag.
+- **Cache eviction loop guarantees `len <= max_size`** under
+  concurrent inserts (previously could overshoot by more than one).
+- **`run_cli` log message corrected** from "Sovereign Rust RAG Server
+  listening on stdio" to "rag-server-mcp CLI" — the message was
+  copied from `run_server` and misleading in CLI mode.
 
-- **`env.example` rewritten to lead with backend recipes.** The
-  compiled defaults point at the reference stack (llama.cpp on :11435
-  embed, :11436 BGE rerank, :4000 expand) — users on that stack need
-  no config. For ollama, vLLM, OpenAI-compatible cloud APIs, or
-  llama.cpp with a different model, `env.example` now provides
-  ready-to-uncomment recipes instead of a single universal template.
-  Addresses the "the defaults look universal but they're not" gap —
-  the compiled values were always the reference stack, not a
-  universal claim. Hardware presets at the bottom now tune only
-  tuning values (chunk size, batch size, rerank K, concurrency);
-  model selection lives in the Backends section.
+### New config
 
-- **New `config` CLI subcommand and `config_dump` MCP tool.** Prints
-  the fully resolved configuration — endpoints, models, chunk size,
-  timeouts, paths — with source annotations (`env` if the underlying
-  env var was set, `default` otherwise). Auth tokens are shown as
-  `<set>`/`<unset>`, never printed. Solves "why can't I connect to
-  my backend?" — the current `RUST_LOG=info` startup line shows paths
-  but not endpoints or models. Output covers all 21 `Config` fields:
-  `[Embed]` includes `max_retries`, and a dedicated `[Timeouts]`
-  section separates `http_timeout_secs` (the main 4 h default) from
-  `expand_timeout_secs` (3 s).
+- `RAG_HTTP_POOL_MAX_IDLE_PER_HOST` (default 10)
+- `RAG_HTTP_POOL_IDLE_TIMEOUT_SECS` (default 30)
 
-- **`RAG_EXPAND_MODEL` — new env var.** The expander previously sent a
-  hardcoded `"local-llama-server"` model name, matching the reference
-  Agentgateway config. Ollama, vLLM, and cloud-proxy users whose chat
-  model is named differently would get a 400 from the expander on every
-  query (graceful failure — the query succeeds without synonyms, but
-  the expander is silently disabled). Now configurable; default stays
-  `"local-llama-server"` so existing setups see no change.
-  `config` output now includes the model under `[Expand]`, bringing the
-  field count to 22.
+### Tests
 
-- **README Communication Model clarified.** The "HTTP is only used
-  outbound" section now names the compiled defaults per endpoint
-  explicitly and points at `env.example`'s Backends section for
-  switching. Previously the README implied the RAG server bundled a
-  specific stack — it doesn't; it's a client.
-
-- **Stale `goose-<name>` comment in `env.example` fixed.** The old
-  comment said `goose-<name>` passes BGE (Swedish). Actual behaviour
-  after the v2.7.0 zshrc fix: `goose-<name>` = default mxbai,
-  `goose-<name>-en` = alias of default, `goose-<name>-sv` = BGE.
-  Documentation-only.
-
-### v2.7.0 — 2026-12-13
-
-Chunk-size tracking, `list-collections` enhancement, and CI test coverage.
-New schema column and new warnings, no API changes to existing commands,
-no new dependencies.
-
-- **Chunk-size tracking per collection.** New column
-  `collections.chunk_size INTEGER` (added via `ALTER TABLE` on upgrade,
-  no data migration; existing collections start at NULL since we can't
-  retroactively know their ingestion size). Populated on first ingest
-  into an empty collection. Subsequent ingests compare the configured
-  `RAG_CHUNK_SIZE` against the stored value and emit a warning when
-  they differ — mixed-size chunks within one collection degrade
-  retrieval quality (embedding distribution shifts, chunk-boundary
-  context differs, reranker calibration is off between short and long
-  chunks) in ways that don't fail tests but do hurt recall. Passing
-  `--force` re-ingests all files at the current size, resolving the
-  mismatch.
-
-- **`list-collections` shows rescore state and chunk size.** Output is
-  now `• name: N documents (M chunks, Kt) [brute-force|rescore]`.
-  Both the chunk size (`?` for empty/pre-2.7.0 collections) and the
-  rescore flag become visible without SQL.
-
-- **`create-collection` message clarified.** Running it on an existing
-  collection now says `already existed` rather than `is now ready`,
-  which was misleading. Behaviour is unchanged — the operation was and
-  remains idempotent.
-
-- **Unit tests for the rescore path.** Five new tests in `src/db.rs`:
-  `get_chunk_texts` order preservation, `enable_rescore` idempotency,
-  brute-force dispatch when rescore is disabled, `search_with_rescore`
-  id-join, and `chunk_size` first-ingest-only semantics. CI now runs
-  `cargo test --locked` in the lint job (it previously did not) and
-  installs `vec0.so` into `resources/extensions/` before the test step
-  so the extension load path is actually exercised. These are the
-  tests that would have caught the three pre-existing bugs that 2.6.x
-  fixed.
-
-- **CI smoke test extended to `vec_normalize`.** The existing
-  `vec_quantize_int8(x, 'unit')` assertion covers the rescore search
-  path; `vec_normalize` is exercised by both the `enable_rescore`
-  backfill and the `search_with_rescore` MATCH clause. A fork build
-  that dropped it would silently break rescore while leaving
-  `search_brute_force` working. The smoke test now asserts both.
-
-- **`env.example` chunk-size comment rewritten.** The previous text
-  conflated two failure modes. Within a single document, re-ingesting
-  with `--force` always deletes old chunks first — no coexistence. The
-  real risk is mixed chunk sizes *across* documents in one collection,
-  which happens silently when `RAG_CHUNK_SIZE` changes without
-  `--force`. The rewritten comment names the actual failure mode and
-  points at the new v2.7.0 tracking.
-
-Known limitations deferred to a later release:
-- Batched `ingest_directory` (single `get_embeddings` call across
-  files). Still deferred from v2.5.0; needs a per-file fallback path
-  to preserve error granularity.
-- Real at-scale benchmark of rescore vs brute-force. README still
-  attributes the fork's ~24× figure as unverified at iGPU scale.
-
-### v2.6.1 — 2026-12-12
-
-Republish of v2.6.0 under a fresh version number. No code changes.
-The v2.6.0 crate was published to crates.io before the final README
-and CI preflight fixes were committed, so this release supersedes it
-with the same feature set. The v2.6.0 version on crates.io is yanked;
-new installs should use v2.6.1. References to "since v2.6.0" in this
-document remain accurate — v2.6.0 and v2.6.1 ship identical code.
-
-### v2.6.0 — 2026-12-12
-
-Opt-in int8 rescore, and a switch to the actively-maintained PhotoStructure
-fork of `sqlite-vec`. No new Rust dependencies, no `rusqlite` /
-`libsqlite3-sys` bump, no mandatory migration, no mandatory re-ingest.
-Existing collections keep the v2.5.1 brute-force path byte-for-byte.
-
-- **Bundled `vec0.so` is now the [photostructure/sqlite-vec][psv] fork (v2.1.1).** Upstream asg017 has been stalled since 2026-03-31 (255 open issues, pre-v1 warning); the fork is actively maintained, ships the int8 quantisation primitives, and is built with ASan/Valgrind/UBSan. The extension is pure C against SQLite's public loadable-extension API, so the existing `rusqlite 0.43` / `libsqlite3-sys` versions load it without a bump. Prebuilt binaries for Linux x64/arm64 (glibc and musl), macOS, and Windows come from the fork's npm package; README §1a documents both the npm extraction path (primary) and a source build (unsupported by upstream, but works).
-
-- **Opt-in per-collection int8 rescore.** New schema column `collections.rescore_enabled INTEGER DEFAULT 0` (added via `ALTER TABLE` on upgrade, no data migration). New CLI subcommands:
-  - `create-collection --rescore` — opt in at creation time.
-  - `enable-rescore --collection X` — opt in an existing collection, or rebuild the coarse index for an already-opted-in one. Idempotent.
-  - Equivalent MCP tool: `enable_rescore`.
-  When a collection is opted in, the server maintains a `vectors_coarse` vec0 table holding int8-quantised copies of every chunk's embedding, and `query` routes through two-stage retrieval: coarse int8 KNN produces a `top_k × RAG_RESCORE_OVERSAMPLE` shortlist, then exact `vec_distance_cosine` on the f32 copy rescores and keeps `top_k`. Collections without the flag use the pre-2.6 `search_brute_force` path byte-for-byte.
-
-- **`RAG_RESCORE_OVERSAMPLE`** — new env var, default 8. Shortlist multiplier for rescored collections. Must be > 0. Ignored elsewhere.
-
-- **Fix: `ingest-file` clap short-flag collision.** `file_path` and `force` both claimed `-f`, causing a startup panic in debug builds and undefined flag behaviour in release. `file_path` now uses `-p`; `--force`/`-f` is unchanged. Pre-existing bug, surfaced by 2.6.0's smoke tests.
-
-- **Fix: `Db::get_chunk_texts` returned rows in doc-id order, not query order.** SQLite's `WHERE id IN (...)` returns rows in index/key order, not in the order the IDs appear in the argument list. Callers (`query`, `hybrid_search`) assumed order preservation, so small collections — where reranking is skipped because candidate count ≤ `RAG_RERANK_MIN_CANDIDATES` — rendered results in doc-id order, which looked unrelated to similarity. Now reordered back to `chunk_ids` order. Pre-existing bug, masked on larger collections by the reranker's own sort.
-
-- **Fix: `search_with_rescore` joins on `id`, not `rowid`.** `vectors` and `vectors_coarse` are independent vec0 tables with independent internal rowid sequences. The first design compared rowids; the fork's vec0 build doesn't expose `rowid` on tables with a TEXT primary key. Correct join is on `id` — the semantic chunk key that both tables share.
-
-[psv]: https://github.com/photostructure/sqlite-vec
-
-### v2.5.1 — 2026-12-11
-
-Performance and correctness follow-ups to `ingest_directory`. Fixes the item deferred from v2.5.0. No API changes, no new dependencies, transaction boundaries unchanged.
-
-- **Phase 1 (extract + chunk) now runs in parallel across files** via `rayon::par_iter().map().collect()`. Order is preserved — the resulting `prepared` Vec is byte-identical to the sequential version, so output ordering, error capture, and downstream logging are unchanged. Wall-clock savings scale with file count and per-file extraction cost: on an 18-file Rust source corpus Phase 1 finishes in ~0.6 s of a 4:40 total run (negligible), but PDF-heavy or many-file ingests spend meaningfully more time in this phase and see a proportional win.
-- **Batched existence pre-check** — one `existing_doc_ids` call for the whole directory replaces N `doc_exists` calls (one per file, each briefly holding the `Mutex<Db>`). The resulting `Arc<HashSet<String>>` is checked per-task without touching the DB lock. Removes lock contention from the spawn loop's hot path.
-- **`--force` short-circuits the existence check entirely.** Previously `doc_exists` ran even with `--force`, discarding the result. Now the check is `existing.contains(..) && !force` — same behaviour, one fewer reason to hold the lock.
-
-Benchmarked on Intel Comet Lake Gen9 / 16 GB with a target-cpu=native release build: 3 PDFs (12 chunks) in 39 s, 18 Rust files (58 chunks) in 4 m 40 s. Phase 2 (embedding) dominates both — the bottleneck is and remains the embedder, not the chunker.
-
-Known limitation (unchanged): SQLite's `SQLITE_MAX_VARIABLE_NUMBER` caps `existing_doc_ids` at ~32 k files per directory. Larger trees return a clean "too many SQL variables" error — split the ingest if that's hit.
-
-### v2.5.0 — 2026-12-11
-
-Four SQLite-level changes in `src/db.rs`. No API surface changes, no new dependencies, transaction boundaries unchanged.
-
-- **WAL journal + `synchronous=NORMAL`** — `journal_mode = WAL` and `synchronous = NORMAL` set on connection open. Readers no longer block during writes; the long-lived MCP server sees consistent query latency even mid-ingest. The relaxed synchronous mode is safe for an index that can be rebuilt from source.
-- **Query-cache invalidation on every write path** — `insert_chunks`, `replace_chunks_batch`, `delete_documents`, `delete_collection`, and `clear_collection` now call `QUERY_CACHE.clear()` **after commit**. Previously `cache.rs` exposed `clear()` with no caller, so the 5-minute TTL was the only thing preventing stale hits; writes within the TTL could return outdated results.
-- **Page-cache and mmap tuning** — `PRAGMA cache_size = -32000` (32 MB) and `PRAGMA mmap_size = 268435456` (256 MB) on open. Hot pages stay in RAM and the kernel serves reads via mmap, cutting page-fault cost on repeated queries. Both pragmas are per-connection and silently no-op on platforms without mmap support.
-- **`prepare_cached()` on read paths** — `search`, `bm25_search`, `hybrid_search`, `get_chunk_texts`, and `existing_doc_ids` no longer re-parse SQL on every call. Fixed-shape queries (`search`, `bm25_search`) hit the statement cache 100 % after warmup; variable-arity queries (`get_chunk_texts`, `existing_doc_ids`) key on placeholder count and stay warm for typical `k` values.
-
-Deferred to a later release: batched `ingest_directory` (single `get_embeddings` across files). Needs a per-file fallback path to preserve error granularity — out of scope for this cut.
+39 total (up from 18 at v2.9.0): 10 cache, 3 chunker, 15 db
+rescore/versioning, 4 db sanitise, 2 expander, 5 `query_preview`.
+New test modules: `cache::tests` (10), `chunker::tests` (3),
+`db::rescore_tests::to_similarity_tests` (3),
+`tools::query::tests` (5).
 
 ---
 

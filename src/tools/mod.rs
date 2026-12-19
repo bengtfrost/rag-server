@@ -77,7 +77,11 @@ pub fn list_tools() -> Vec<serde_json::Value> {
                     "directory_path": {"type": "string"},
                     "file_extensions": {"type": "array", "items": {"type": "string"}},
                     "encoding": {"type": "string"},
-                    "force": {"type": "boolean"}
+                    "force": {"type": "boolean"},
+                    // v3.0: this was exposed on the CLI (`--no-recursive`) but
+                    // not in the MCP schema, so MCP clients could not request
+                    // non-recursive ingest.
+                    "no_recursive": {"type": "boolean", "default": false}
                 },
                 "required": ["collection", "directory_path"]
             }),

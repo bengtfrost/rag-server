@@ -2,7 +2,7 @@ use crate::config::Config;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::{debug, warn};
 
 pub async fn get_embeddings(
@@ -20,9 +20,8 @@ pub async fn get_embeddings(
     // 2, not 4: concurrent-files (up to 4) × concurrent-batches (4) produced
     // 16 simultaneous requests to a 15W iGPU — the source of 5xx under load.
     // Users with headroom can raise this via RAG_MAX_CONCURRENT_REQUESTS.
-    let max_concurrent = cfg.max_concurrent_requests.unwrap_or(2);
+    let max_concurrent = cfg.max_concurrent_requests;
     let mut all_embeddings = Vec::with_capacity(total);
-    let start = Instant::now();
 
     let batches: Vec<Vec<String>> = texts
         .chunks(batch_size)
@@ -97,17 +96,17 @@ pub async fn get_embeddings(
         all_embeddings.extend(batch);
     }
 
-    let _ = start.elapsed();
     Ok(all_embeddings)
 }
 
-/// POST to the embedding endpoint with retries on transient failures.
+/// POST with retries on transient failures. Shared by the embedder and
+/// reranker paths so both have consistent retry behavior.
 ///
 /// Retries on: 5xx, 429, and network errors. Fails immediately on
 /// non-retriable 4xx (400, 404, 415, ...). Exponential backoff:
 /// 200 ms → 1 s → 5 s → (capped at 10 s per attempt). Respects
 /// `RAG_EMBED_MAX_RETRIES` (default 3, 0 disables).
-async fn post_with_retry(
+pub async fn post_with_retry(
     client: &Client,
     url: &str,
     payload: &serde_json::Value,
@@ -115,7 +114,6 @@ async fn post_with_retry(
     max_retries: u32,
 ) -> anyhow::Result<reqwest::Response> {
     let mut delay = Duration::from_millis(200);
-    let mut last_err: Option<anyhow::Error> = None;
 
     for attempt in 0..=max_retries {
         let result = client
@@ -130,13 +128,10 @@ async fn post_with_retry(
                 let status = resp.status();
                 status.is_server_error() || status.as_u16() == 429
             }
-            Err(_) => true, // network errors are retriable
+            Err(_) => true,
         };
 
         if !retriable {
-            // Success or non-retriable 4xx → convert via error_for_status.
-            // This is the fix: without it, a 4xx response body would parse
-            // as JSON and produce "Missing 'data' in embedding response".
             return result?.error_for_status().map_err(Into::into);
         }
 
@@ -146,31 +141,28 @@ async fn post_with_retry(
                     attempt = attempt + 1,
                     status = %resp.status(),
                     retry_in_ms = delay.as_millis(),
-                    "Embedding request returned retriable status, retrying"
+                    "HTTP request returned retriable status, retrying"
                 ),
                 Err(e) => warn!(
                     attempt = attempt + 1,
                     error = %e,
                     retry_in_ms = delay.as_millis(),
-                    "Embedding request failed (network), retrying"
+                    "HTTP request failed (network), retrying"
                 ),
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 5).min(Duration::from_secs(10));
-            last_err = Some(match result {
-                Ok(resp) => anyhow::anyhow!("HTTP status {} for url ({url})", resp.status()),
-                Err(e) => e.into(),
-            });
             continue;
         }
 
+        // Last attempt was retriable and we're out of retries.
         return match result {
             Ok(resp) => resp.error_for_status().map_err(Into::into),
             Err(e) => Err(e.into()),
         };
     }
 
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("embedding retries exhausted")))
+    unreachable!("loop above returns on every path")
 }
 
 fn progress_bar(pct: f64, width: usize) -> String {

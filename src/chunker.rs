@@ -3,6 +3,12 @@ use regex::Regex;
 use std::sync::{LazyLock, OnceLock};
 use tokenizers::Tokenizer;
 
+/// Sentences end with `.`, `!`, or `?` followed by whitespace and an
+/// **uppercase** letter. The uppercase requirement is deliberate —
+/// it avoids splitting "e.g. something" and "i.e. x" — but it means
+/// lowercase-only text (e.g. some legal styles, code comments) will
+/// not split on sentence boundaries and will fall back to token-limit
+/// chunking. Known trade-off.
 static SENTENCE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([.!?])\s+([A-ZÅÄÖ])").unwrap());
 
@@ -30,6 +36,40 @@ pub struct BgeChunker {
     tokenizer: &'static Tokenizer,
 }
 
+/// Split `text` into sentences on `.`, `!`, `?` followed by whitespace
+/// and an uppercase letter.
+///
+/// Free function rather than a method so tests can exercise the logic
+/// without constructing a `BgeChunker` (which requires loading the
+/// tokenizer from disk, and the `OnceLock` may not be initialized).
+/// [`BgeChunker::split_sentences`] delegates here.
+///
+/// The uppercase-after-punctuation requirement is deliberate — it
+/// avoids splitting "e.g. something" and "i.e. x" — but it means
+/// lowercase-only text (some legal styles, code comments) will not
+/// split on sentence boundaries and will fall back to token-limit
+/// chunking. Known trade-off.
+pub(crate) fn split_sentences_impl(text: &str) -> Vec<String> {
+    let text_clean = text.replace('\n', " ");
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    for cap in SENTENCE_RE.captures_iter(&text_clean) {
+        let end = cap.get(1).unwrap().end();
+        let sentence = text_clean[start..end].trim();
+        if !sentence.is_empty() {
+            sentences.push(sentence.to_string());
+        }
+        start = end;
+    }
+    if start < text_clean.len() {
+        let sentence = text_clean[start..].trim();
+        if !sentence.is_empty() {
+            sentences.push(sentence.to_string());
+        }
+    }
+    sentences
+}
+
 impl BgeChunker {
     pub fn new(path: &str) -> anyhow::Result<Self> {
         Ok(Self {
@@ -39,26 +79,10 @@ impl BgeChunker {
 
     // Kept as a method (rather than an associated fn) for API symmetry with
     // `chunk_text`, and because external callers use `chunker.split_sentences(..)`.
+    // Delegates to the free function so tests can run without the tokenizer.
     #[allow(clippy::unused_self)]
     pub fn split_sentences(&self, text: &str) -> Vec<String> {
-        let text_clean = text.replace('\n', " ");
-        let mut sentences = Vec::new();
-        let mut start = 0;
-        for cap in SENTENCE_RE.captures_iter(&text_clean) {
-            let end = cap.get(1).unwrap().end();
-            let sentence = text_clean[start..end].trim();
-            if !sentence.is_empty() {
-                sentences.push(sentence.to_string());
-            }
-            start = end;
-        }
-        if start < text_clean.len() {
-            let sentence = text_clean[start..].trim();
-            if !sentence.is_empty() {
-                sentences.push(sentence.to_string());
-            }
-        }
-        sentences
+        split_sentences_impl(text)
     }
 
     pub fn count_tokens(&self, text: &str) -> usize {
@@ -144,4 +168,33 @@ pub fn chunk_text_exact(
 ) -> anyhow::Result<Vec<String>> {
     let chunker = BgeChunker::new(tokenizer_path)?;
     Ok(chunker.chunk_text(text, max_tokens, overlap_tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_sentences_impl;
+
+    // These tests exercise `split_sentences_impl` directly, so they do not
+    // touch the tokenizer `OnceLock` — no disk read, no CI-portability
+    // problem. `BgeChunker::split_sentences` is a one-line delegate.
+
+    #[test]
+    fn split_sentences_basic() {
+        let s = split_sentences_impl("Hello. World! How are you?");
+        assert_eq!(s, vec!["Hello.", "World!", "How are you?"]);
+    }
+
+    #[test]
+    fn split_sentences_lowercase_does_not_split() {
+        // Deliberate: "e.g." has lowercase after punctuation, so the
+        // uppercase-required regex does not split there.
+        let s = split_sentences_impl("e.g. something. Next one.");
+        assert_eq!(s, vec!["e.g. something.", "Next one."]);
+    }
+
+    #[test]
+    fn split_sentences_empty() {
+        let got = split_sentences_impl("");
+        assert_eq!(got.len(), 0, "empty input should yield no sentences");
+    }
 }

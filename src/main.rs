@@ -137,8 +137,8 @@ async fn run_server() -> anyhow::Result<()> {
     let client = Arc::new(
         reqwest::Client::builder()
             .timeout(Duration::from_secs(cfg.timeout_secs))
-            .pool_max_idle_per_host(10)
-            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(cfg.http_pool_max_idle_per_host)
+            .pool_idle_timeout(Duration::from_secs(cfg.http_pool_idle_timeout_secs))
             .build()?,
     );
 
@@ -149,6 +149,8 @@ async fn run_server() -> anyhow::Result<()> {
         rerank_url = %cfg.rerank_url,
         expand_url = %cfg.expand_url,
         timeout_secs = cfg.timeout_secs,
+        pool_max_idle_per_host = cfg.http_pool_max_idle_per_host,
+        pool_idle_timeout_secs = cfg.http_pool_idle_timeout_secs,
         "Sovereign Rust RAG Server listening on stdio"
     );
 
@@ -313,11 +315,31 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
     }
 
     let db = Arc::new(Mutex::new(Db::new(&cfg.db_path)?));
+    // No `Arc` needed: reqwest::Client is already internally Arc'd, and
+    // CLI mode passes it by reference to a single tool function. The
+    // outer `Arc` in `run_server` is required because the client is
+    // cloned into a spawned task that may outlive the current scope.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs))
-        .pool_max_idle_per_host(10)
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(cfg.http_pool_max_idle_per_host)
+        .pool_idle_timeout(Duration::from_secs(cfg.http_pool_idle_timeout_secs))
         .build()?;
+
+    // CLI mode is not a server. Do not say "listening on stdio" — the
+    // process executes one command and exits. The default log filter
+    // shows INFO on stderr, so this tells the user which config is in
+    // effect without pretending to be an MCP server.
+    info!(
+        db = %cfg.db_path,
+        tokenizer = %cfg.tokenizer_path,
+        embed_url = %cfg.embed_url,
+        rerank_url = %cfg.rerank_url,
+        expand_url = %cfg.expand_url,
+        timeout_secs = cfg.timeout_secs,
+        pool_max_idle_per_host = cfg.http_pool_max_idle_per_host,
+        pool_idle_timeout_secs = cfg.http_pool_idle_timeout_secs,
+        "rag-server-mcp CLI"
+    );
 
     match command {
         Commands::CreateCollection(args) => {

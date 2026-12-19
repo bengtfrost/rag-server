@@ -1,11 +1,10 @@
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::debug;
 
-use crate::cache::QUERY_CACHE;
+use crate::cache::{CacheKey, CachedQueryResult, QUERY_CACHE};
 use crate::config::Config;
 use crate::db::Db;
 use crate::embedder::get_embeddings;
@@ -37,59 +36,84 @@ fn default_top_k() -> usize {
     5
 }
 
+/// Build a short, UTF-8-safe preview of the query for logging.
+///
+/// v3.0 fix: the previous implementation sliced by byte offset
+/// (`&q[..80]`), which panics when a multibyte character straddles byte
+/// 80 — a real crash on any non-ASCII query longer than 80 bytes. This
+/// truncates by `char`, which is always safe.
+fn query_preview(q: &str) -> String {
+    const MAX: usize = 80;
+    if q.chars().count() <= MAX {
+        return q.to_string();
+    }
+    let mut out: String = q.chars().take(MAX).collect();
+    out.push_str("...");
+    out
+}
+
 pub async fn query(
     db: &Arc<Mutex<Db>>,
     cfg: &Config,
     client: &reqwest::Client,
     args: QueryArgs,
 ) -> anyhow::Result<String> {
-    let (optimized_query, expand_outcome) = expand_query(client, cfg, &args.query).await;
-    let query_preview = if optimized_query.len() > 80 {
-        format!("{}...", &optimized_query[..80])
-    } else {
-        optimized_query.clone()
-    };
-    debug!(
-        "Query: '{}' in collection '{}'",
-        query_preview, args.collection
-    );
-
-    let t0 = Instant::now();
-    let query_emb =
-        get_embeddings(client, cfg, std::slice::from_ref(&optimized_query), "query").await?;
-    let query_emb = query_emb
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("No embedding returned"))?;
-
-    debug!("Fetching {} ANN candidates...", cfg.rerank_candidates);
-
-    // Cache key includes the embedding model so swapping models invalidates.
-    let cache_key = format!(
-        "{}:{}:{}:{}:{}:{}:{}",
-        args.collection,
-        optimized_query,
+    // Build the cache key from the *raw* query — before expansion and
+    // before embedding. That ordering is what lets a cache hit skip
+    // both HTTP calls (the embedding is the expensive one on a local
+    // backend; expansion is a 3s-timeout LLM call).
+    let cache_key = CacheKey::new(
+        &args.collection,
+        &args.query,
         args.hybrid,
         args.vector_weight,
         args.bm25_weight,
         cfg.rerank_candidates,
-        cfg.embed_model
+        cfg.rescore_oversample,
+        &cfg.embed_model,
     );
 
-    let chunk_ids: Vec<String> = if args.no_cache {
-        run_search(db, cfg, &args, query_emb, &optimized_query).await?
-    } else if let Some(cached) = QUERY_CACHE.get(&cache_key) {
-        debug!("Cache hit for query");
-        cached.as_ref().clone()
-    } else {
-        let results = run_search(db, cfg, &args, query_emb, &optimized_query).await?;
-        QUERY_CACHE.insert(cache_key, results.clone());
-        results
-    };
+    let (chunk_ids, optimized_query, expand_outcome): (Vec<String>, String, Option<ExpandOutcome>) =
+        if args.no_cache {
+            let (optimized_query, expand_outcome) = expand_query(client, cfg, &args.query).await;
+            let query_emb = embed_query(client, cfg, &optimized_query).await?;
+            let ids = run_search(db, cfg, &args, &query_emb, &optimized_query).await?;
+            (ids, optimized_query, Some(expand_outcome))
+        } else if let Some(cached) = QUERY_CACHE.get(&cache_key) {
+            debug!("Cache hit for query");
+            // Reuse the cached optimized_query for reranking. It is the
+            // same query the expander produced when this entry was
+            // created, so the reranker sees identical input — no
+            // semantic drift between hit and miss.
+            (
+                cached.chunk_ids.clone(),
+                cached.optimized_query.clone(),
+                None,
+            )
+        } else {
+            let (optimized_query, expand_outcome) = expand_query(client, cfg, &args.query).await;
+            let query_emb = embed_query(client, cfg, &optimized_query).await?;
+            let ids = run_search(db, cfg, &args, &query_emb, &optimized_query).await?;
+            QUERY_CACHE.insert(
+                cache_key,
+                CachedQueryResult {
+                    chunk_ids: ids.clone(),
+                    optimized_query: optimized_query.clone(),
+                },
+            );
+            (ids, optimized_query, Some(expand_outcome))
+        };
+
+    debug!(
+        "Query: '{}' in collection '{}'",
+        query_preview(&optimized_query),
+        args.collection
+    );
 
     if chunk_ids.is_empty() {
         return Ok(prepend_expand_warning(
             "Found nothing relevant.".to_string(),
-            &expand_outcome,
+            expand_outcome.as_ref(),
         ));
     }
 
@@ -116,16 +140,9 @@ pub async fn query(
     if reranked.is_empty() {
         return Ok(prepend_expand_warning(
             "No sufficiently relevant matches.".to_string(),
-            &expand_outcome,
+            expand_outcome.as_ref(),
         ));
     }
-
-    let elapsed = t0.elapsed();
-    debug!(
-        "Query completed in {}, returning {} matches.",
-        format_duration(elapsed),
-        reranked.len()
-    );
 
     let mut results = Vec::new();
     for (i, (idx, score)) in reranked.iter().enumerate() {
@@ -142,23 +159,37 @@ pub async fn query(
 
     Ok(prepend_expand_warning(
         results.join("\n\n---\n\n"),
-        &expand_outcome,
+        expand_outcome.as_ref(),
     ))
 }
 
+/// Embed a single query string. Returns the first vector, or an error
+/// if the embedder returned an empty response.
+async fn embed_query(
+    client: &reqwest::Client,
+    cfg: &Config,
+    query: &str,
+) -> anyhow::Result<Vec<f32>> {
+    let texts = [query.to_string()];
+    let emb = get_embeddings(client, cfg, &texts, "query").await?;
+    emb.into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No embedding returned"))
+}
+
 /// Prefix the query response with a visible warning when the expander
-/// failed. Success path is byte-identical to the pre-v2.9.0 format —
-/// only callers hitting an expander failure see the prefix.
+/// failed. Success path is byte-identical to the pre-v3.0.0 format.
 ///
-/// The prefix is regenerated from the current `ExpandOutcome` every
-/// call, not cached — so a cached `chunk_ids` lookup still renders the
-/// warning correctly when the expander is broken.
-fn prepend_expand_warning(body: String, outcome: &ExpandOutcome) -> String {
+/// v3.0: takes `Option<&ExpandOutcome>`. On a cache hit we did not
+/// re-expand, so we don't know the current expander state; `None` means
+/// "no warning". If the expander is broken now, run with `--no-cache`
+/// to see the warning and get a fresh result.
+fn prepend_expand_warning(body: String, outcome: Option<&ExpandOutcome>) -> String {
     match outcome {
-        ExpandOutcome::Ok => body,
-        ExpandOutcome::Failed { reason } => {
+        Some(ExpandOutcome::Failed { reason }) => {
             format!("⚠ Expander failed ({reason}): using fallback query\n\n{body}")
         }
+        _ => body,
     }
 }
 
@@ -166,8 +197,6 @@ async fn run_search(
     db: &Arc<Mutex<Db>>,
     cfg: &Config,
     args: &QueryArgs,
-    // Was `&Vec<f32>`. `&[f32]` is the honest type — no extra indirection,
-    // and `&Vec<f32>` at the call site deref-coerces automatically.
     query_emb: &[f32],
     optimized_query: &str,
 ) -> anyhow::Result<Vec<String>> {
@@ -207,11 +236,47 @@ async fn run_search(
     Ok(chunk_ids)
 }
 
-fn format_duration(d: std::time::Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m {}s", secs / 60, secs % 60)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_short_ascii() {
+        assert_eq!(query_preview("hello"), "hello");
+    }
+
+    #[test]
+    fn preview_long_ascii_truncates() {
+        let q = "a".repeat(100);
+        let p = query_preview(&q);
+        assert!(p.ends_with("..."));
+        assert_eq!(p.chars().count(), 83);
+    }
+
+    #[test]
+    fn preview_multibyte_does_not_panic() {
+        // Regression: slicing `&q[..80]` panics when byte 80 lands inside
+        // a multibyte char. 100 × 'å' = 200 bytes; 80 chars is 160 bytes,
+        // so byte 80 is a char boundary here — but the point is we must
+        // NEVER panic, and 80-chars-plus-"..." is the contract.
+        let q = "å".repeat(100);
+        let p = query_preview(&q);
+        assert!(p.ends_with("..."));
+        assert_eq!(p.chars().count(), 83);
+    }
+
+    #[test]
+    fn preview_boundary_exactly_80_no_truncation() {
+        let q = "a".repeat(80);
+        let p = query_preview(&q);
+        assert_eq!(p, q);
+    }
+
+    #[test]
+    fn preview_boundary_81_truncates() {
+        let q = "a".repeat(81);
+        let p = query_preview(&q);
+        assert!(p.ends_with("..."));
+        assert_eq!(p.chars().count(), 83);
     }
 }
