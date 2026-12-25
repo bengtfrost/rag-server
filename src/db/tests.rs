@@ -309,7 +309,10 @@ fn rescore_on_empty_collection_returns_empty() {
 
     let query = vec![0.1f32; 1024];
     let results = db.search("c", query, 3, 8).unwrap();
-    assert!(results.is_empty(), "empty collection should return no results");
+    assert!(
+        results.is_empty(),
+        "empty collection should return no results"
+    );
 }
 
 #[test]
@@ -322,17 +325,19 @@ fn concurrent_insert_chunks_no_duplicate_active() {
     let chunks = vec!["chunk 0".to_string(), "chunk 1".to_string()];
     let embs = vec![vec![0.1f32; 1024], vec![0.1f32; 1024]];
 
-    let handles: Vec<_> = (0..2).map(|_| {
-        let db = Arc::clone(&db);
-        let chunks = chunks.clone();
-        let embs = embs.clone();
-        std::thread::spawn(move || {
-            db.lock()
-                .unwrap()
-                .insert_chunks("c", "p", &chunks, &embs)
-                .unwrap();
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let db = Arc::clone(&db);
+            let chunks = chunks.clone();
+            let embs = embs.clone();
+            std::thread::spawn(move || {
+                db.lock()
+                    .unwrap()
+                    .insert_chunks("c", "p", &chunks, &embs)
+                    .unwrap();
+            })
         })
-    }).collect();
+        .collect();
 
     for h in handles {
         h.join().unwrap();
@@ -341,25 +346,31 @@ fn concurrent_insert_chunks_no_duplicate_active() {
     let db_guard = db.lock().unwrap();
     let conn = db_guard.test_conn();
 
-    let gen_count: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT generation) FROM docs WHERE parent_id = 'p'",
-        [],
-        |r| r.get(0),
-    ).unwrap();
+    let gen_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT generation) FROM docs WHERE parent_id = 'p'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(gen_count, 2, "two concurrent inserts → two generations");
 
-    let active_gen_count: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT generation) FROM docs
+    let active_gen_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT generation) FROM docs
          WHERE parent_id = 'p' AND active = 1",
-        [],
-        |r| r.get(0),
-    ).unwrap();
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(active_gen_count, 1, "only one generation should be active");
 
-    let active_chunks: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM docs WHERE parent_id = 'p' AND active = 1",
-        [],
-        |r| r.get(0),
-    ).unwrap();
+    let active_chunks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM docs WHERE parent_id = 'p' AND active = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(active_chunks, 2, "no duplicate active chunks");
 }

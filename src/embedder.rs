@@ -215,7 +215,6 @@ fn progress_bar(pct: f64, width: usize) -> String {
     format!("[{}] {:.0}%", bar, pct * 100.0)
 }
 
-
 /// Verify the embedding backend returned the expected number of vectors
 /// for a batch. A truncated response would otherwise silently misalign
 /// chunks and embeddings — the ith vector would pair with the wrong chunk.
@@ -302,25 +301,25 @@ mod tests {
             json!({"index": 0}),
             json!({"index": 1}),
         ];
-        assert!(validate_embedding_indices(&dup).is_err(), "duplicate must fail");
+        assert!(
+            validate_embedding_indices(&dup).is_err(),
+            "duplicate must fail"
+        );
     }
 
     #[test]
     fn missing_indices_pass() {
-        let data = vec![
-            json!({"embedding": [0.1]}),
-            json!({"embedding": [0.2]}),
-        ];
+        let data = vec![json!({"embedding": [0.1]}), json!({"embedding": [0.2]})];
         validate_embedding_indices(&data).unwrap();
     }
 
     #[test]
     fn mixed_index_presence_errors() {
-        let data = vec![
-            json!({"index": 0}),
-            json!({"embedding": [0.1]}),
-        ];
-        assert!(validate_embedding_indices(&data).is_err(), "mixed must fail");
+        let data = vec![json!({"index": 0}), json!({"embedding": [0.1]})];
+        assert!(
+            validate_embedding_indices(&data).is_err(),
+            "mixed must fail"
+        );
     }
 
     /// End-to-end test for audit §4 #3: a backend that returns fewer
@@ -333,7 +332,7 @@ mod tests {
     /// actual serialization of `Config`.
     #[tokio::test]
     async fn get_embeddings_rejects_truncated_response() {
-        use super::{get_embeddings_with_endpoint, EmbedEndpoint};
+        use super::{EmbedEndpoint, get_embeddings_with_endpoint};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -367,7 +366,7 @@ mod tests {
             batch_size: 3,
             max_concurrent: 1,
             timeout_secs: 10,
-            max_retries: 0,  // fail on first attempt, no retry delay
+            max_retries: 0, // fail on first attempt, no retry delay
         };
 
         let texts = vec!["a".to_string(), "b".to_string(), "c".to_string()];

@@ -13,10 +13,7 @@ pub struct DeleteDocumentsArgs {
     pub ids: Vec<String>,
 }
 
-pub fn delete_documents(
-    db: &Arc<Mutex<Db>>,
-    args: DeleteDocumentsArgs,
-) -> anyhow::Result<String> {
+pub fn delete_documents(db: &Arc<Mutex<Db>>, args: DeleteDocumentsArgs) -> anyhow::Result<String> {
     let db_guard = crate::db::lock_db(db)?;
 
     if !db_guard.collection_exists(&args.collection)? {

@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-use super::Db;
 use super::CollectionInfo;
+use super::Db;
 use crate::cache::QUERY_CACHE;
 
 impl Db {
@@ -223,8 +223,6 @@ impl Db {
         QUERY_CACHE.invalidate_collection(collection);
         Ok(())
     }
-
-
 }
 
 /// Delete every chunk belonging to `doc_id` in `collection`.
@@ -260,4 +258,3 @@ fn delete_doc_chunks(conn: &Connection, collection: &str, doc_id: &str) -> Resul
     )?;
     Ok(())
 }
-

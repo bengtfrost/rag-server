@@ -219,7 +219,6 @@ impl Db {
     }
 }
 
-
 #[cfg(test)]
 impl Db {
     /// Test-only accessor for direct SQL verification. Production code
@@ -229,7 +228,6 @@ impl Db {
         &self.conn
     }
 }
-
 
 /// True if `table` has a column named `column`. `table` and `column` are
 /// always hardcoded literals at the call site, so the `format!` here is
@@ -246,7 +244,6 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(false)
 }
 
-
 /// Resolve the sqlite-vec extension path.
 ///
 /// Delegates to [`crate::config::resolve_vec0_extension_path`], which
@@ -258,4 +255,3 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 fn resolve_vec_extension() -> String {
     crate::config::resolve_vec0_extension_path()
 }
-

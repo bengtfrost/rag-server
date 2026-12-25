@@ -10,10 +10,7 @@ pub struct EnableRescoreArgs {
     pub collection: String,
 }
 
-pub fn enable_rescore(
-    db: &Arc<Mutex<Db>>,
-    args: EnableRescoreArgs,
-) -> anyhow::Result<String> {
+pub fn enable_rescore(db: &Arc<Mutex<Db>>, args: EnableRescoreArgs) -> anyhow::Result<String> {
     let mut db_guard = crate::db::lock_db(db)?;
     let was_enabled = db_guard.is_rescore_enabled(&args.collection)?;
     db_guard.enable_rescore(&args.collection)?;

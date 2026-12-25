@@ -249,7 +249,6 @@ impl Db {
     }
 }
 
-
 /// Normalize a raw score stream to similarity ∈ [0, 1]: best → 1.0,
 /// worst → 0.0.
 ///
@@ -297,7 +296,6 @@ fn sanitise_fts_query(q: &str) -> String {
         .join(" ")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::sanitise_fts_query;
@@ -328,69 +326,66 @@ mod tests {
     }
 }
 
-    #[cfg(test)]
-    mod to_similarity_tests {
-        use super::to_similarity;
+#[cfg(test)]
+mod to_similarity_tests {
+    use super::to_similarity;
 
-        #[test]
-        fn empty_input_returns_empty() {
-            let empty: Vec<(String, f64)> = vec![];
-            assert_eq!(to_similarity(&empty).len(), 0);
-        }
+    #[test]
+    fn empty_input_returns_empty() {
+        let empty: Vec<(String, f64)> = vec![];
+        assert_eq!(to_similarity(&empty).len(), 0);
+    }
 
-        #[test]
-        fn range_zero_all_perfect() {
-            // All-identical raw scores → every item gets similarity 1.0.
-            let s = vec![
-                ("a".to_string(), 0.5),
-                ("b".to_string(), 0.5),
-                ("c".to_string(), 0.5),
-            ];
-            let out = to_similarity(&s);
-            assert!(out.iter().all(|(_, sim)| (*sim - 1.0).abs() < 1e-9));
-        }
+    #[test]
+    fn range_zero_all_perfect() {
+        // All-identical raw scores → every item gets similarity 1.0.
+        let s = vec![
+            ("a".to_string(), 0.5),
+            ("b".to_string(), 0.5),
+            ("c".to_string(), 0.5),
+        ];
+        let out = to_similarity(&s);
+        assert!(out.iter().all(|(_, sim)| (*sim - 1.0).abs() < 1e-9));
+    }
 
-        #[test]
-        fn negative_raw_scores_are_handled() {
-            // Vector cosine distances can be negative (anti-aligned vectors).
-            // The min-max normalization must still put the *best* (min) at 1.0.
-            let s = vec![
-                ("a".to_string(), -0.8),
-                ("b".to_string(), -0.2),
-                ("c".to_string(), 0.4),
-            ];
-            let out = to_similarity(&s);
-            let by_id = |id: &str| out.iter().find(|(k, _)| k == id).unwrap().1;
-            // min = -0.8 → best → 1.0
-            assert!((by_id("a") - 1.0).abs() < 1e-9);
-            // max = 0.4 → worst → 0.0
-            assert!(by_id("c").abs() < 1e-9);
-            // b is in the middle: (0.4 - (-0.2)) / 1.2 = 0.5
-            assert!((by_id("b") - 0.5).abs() < 1e-9);
-        }
+    #[test]
+    fn negative_raw_scores_are_handled() {
+        // Vector cosine distances can be negative (anti-aligned vectors).
+        // The min-max normalization must still put the *best* (min) at 1.0.
+        let s = vec![
+            ("a".to_string(), -0.8),
+            ("b".to_string(), -0.2),
+            ("c".to_string(), 0.4),
+        ];
+        let out = to_similarity(&s);
+        let by_id = |id: &str| out.iter().find(|(k, _)| k == id).unwrap().1;
+        // min = -0.8 → best → 1.0
+        assert!((by_id("a") - 1.0).abs() < 1e-9);
+        // max = 0.4 → worst → 0.0
+        assert!(by_id("c").abs() < 1e-9);
+        // b is in the middle: (0.4 - (-0.2)) / 1.2 = 0.5
+        assert!((by_id("b") - 0.5).abs() < 1e-9);
+    }
 
-        #[test]
-        fn near_identical_scores_are_treated_as_tied() {
-            // Two scores 1e-12 apart: without the epsilon floor, the
-            // division would amplify floating-point noise into 0.0/1.0
-            // splits (or NaN on a subnormal range). With the floor both
-            // are treated as tied and map to 1.0.
-            let s = vec![
-                ("a".to_string(), 1.0),
-                ("b".to_string(), 1.0 + 1e-12),
-            ];
-            let out = to_similarity(&s);
-            for (_, sim) in &out {
-                assert!(sim.is_finite(), "non-finite similarity: {sim}");
-                assert!((sim - 1.0).abs() < 1e-9, "expected 1.0, got {sim}");
-            }
-        }
-
-        #[test]
-        fn single_element_is_perfect_match() {
-            let s = vec![("a".to_string(), -127.35)];
-            let out = to_similarity(&s);
-            assert_eq!(out.len(), 1);
-            assert!((out[0].1 - 1.0).abs() < 1e-9);
+    #[test]
+    fn near_identical_scores_are_treated_as_tied() {
+        // Two scores 1e-12 apart: without the epsilon floor, the
+        // division would amplify floating-point noise into 0.0/1.0
+        // splits (or NaN on a subnormal range). With the floor both
+        // are treated as tied and map to 1.0.
+        let s = vec![("a".to_string(), 1.0), ("b".to_string(), 1.0 + 1e-12)];
+        let out = to_similarity(&s);
+        for (_, sim) in &out {
+            assert!(sim.is_finite(), "non-finite similarity: {sim}");
+            assert!((sim - 1.0).abs() < 1e-9, "expected 1.0, got {sim}");
         }
     }
+
+    #[test]
+    fn single_element_is_perfect_match() {
+        let s = vec![("a".to_string(), -127.35)];
+        let out = to_similarity(&s);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].1 - 1.0).abs() < 1e-9);
+    }
+}

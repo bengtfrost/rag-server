@@ -227,7 +227,6 @@ pub async fn ingest_directory(
         let collection = args.collection.clone();
         let force = args.force;
         tasks.push(tokio::spawn(async move {
-
             let outcome: anyhow::Result<(usize, String)> = async {
                 if let Some(e) = err {
                     return Ok((0, format!("error – {e}")));
