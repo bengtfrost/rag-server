@@ -28,8 +28,8 @@ jobs:
     steps:
       - name: Verify builder base image exists
         run: |
-          docker pull rust:1.100.0-slim-trixie >/dev/null
-          echo "✓ rust:1.100.0-slim-trixie available"
+          docker pull rust:1.101.0-slim-trixie >/dev/null
+          echo "✓ rust:1.101.0-slim-trixie available"
       - name: Verify runtime base image exists
         run: |
           docker pull debian:trixie-slim >/dev/null
@@ -68,10 +68,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust 1.100.0
+      - name: Install Rust 1.101.0
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.0"
+          toolchain: "1.101.0"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install vec0.so for tests

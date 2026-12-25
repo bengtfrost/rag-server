@@ -3,7 +3,7 @@
 # =============================================================================
 # Stage 1: Builder — compile the Rust binary for the target architecture
 # =============================================================================
-FROM rust:1.100.0-slim-trixie AS builder
+FROM rust:1.101.0-slim-trixie AS builder
 
 # Build dependencies:
 #   build-essential  → cc/ld for openssl-sys and the `cc` crate
