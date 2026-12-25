@@ -4,7 +4,8 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{Mutex, Semaphore};
+use std::sync::Mutex;
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use walkdir::WalkDir;
 
@@ -135,7 +136,7 @@ pub async fn ingest_directory(
     );
 
     {
-        let db_guard = db.lock().await;
+        let db_guard = crate::db::lock_db(db)?;
         db_guard.insert_collection(&args.collection)?;
         db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
     }
@@ -203,7 +204,7 @@ pub async fn ingest_directory(
     // DB is unreachable.
     let existing: Arc<std::collections::HashSet<String>> = {
         let all_ids: Vec<String> = prepared.iter().map(|(_, id, _, _)| id.clone()).collect();
-        let db_guard = db.lock().await;
+        let db_guard = crate::db::lock_db(db)?;
         Arc::new(db_guard.existing_doc_ids(&args.collection, &all_ids)?)
     };
 
@@ -225,9 +226,7 @@ pub async fn ingest_directory(
         let existing = Arc::clone(&existing);
         let collection = args.collection.clone();
         let force = args.force;
-        let permit = sem.clone().acquire_owned().await.unwrap();
         tasks.push(tokio::spawn(async move {
-            let _permit = permit;
 
             let outcome: anyhow::Result<(usize, String)> = async {
                 if let Some(e) = err {
@@ -240,11 +239,17 @@ pub async fn ingest_directory(
                     return Ok((0, "already indexed".to_string()));
                 }
 
-                let embeddings = get_embeddings(&client, &cfg, &chunks, &doc_id).await?;
-                {
-                    let mut db_guard = db.lock().await;
-                    db_guard.insert_chunks(&collection, &doc_id, &chunks, &embeddings)?;
-                }
+                let embeddings = {
+                    let _permit = sem.acquire().await?;
+                    get_embeddings(&client, &cfg, &chunks, &doc_id).await?
+                };
+                let collection_c = collection.clone();
+                let doc_id_c = doc_id.clone();
+                let chunks = crate::db::run_db(&db, move |locked| {
+                    locked.insert_chunks(&collection_c, &doc_id_c, &chunks, &embeddings)?;
+                    Ok(chunks)
+                })
+                .await?;
 
                 let action = if force { "re-indexed" } else { "indexed" };
                 let noun = if chunks.len() == 1 {

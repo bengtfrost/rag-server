@@ -2,7 +2,7 @@ use crate::db::Db;
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 #[derive(Debug, Deserialize, Args)]
 pub struct CreateCollectionArgs {
@@ -16,11 +16,11 @@ pub struct CreateCollectionArgs {
     pub rescore: bool,
 }
 
-pub async fn create_collection(
+pub fn create_collection(
     db: &Arc<Mutex<Db>>,
     args: CreateCollectionArgs,
 ) -> anyhow::Result<String> {
-    let mut db_guard = db.lock().await;
+    let mut db_guard = crate::db::lock_db(db)?;
     let existed = db_guard.collection_exists(&args.name)?;
     db_guard.insert_collection(&args.name)?;
 

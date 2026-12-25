@@ -33,10 +33,11 @@ mod tools;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::{self, BufRead};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -130,6 +131,31 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ShutdownReason {
+    Interrupt,
+    Terminate,
+}
+
+/// Resolve on SIGINT (all platforms) or SIGTERM (Unix). Returns which
+/// signal fired so the caller can log it.
+async fn wait_for_shutdown_signal() -> ShutdownReason {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => ShutdownReason::Interrupt,
+            _ = sigterm.recv() => ShutdownReason::Terminate,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        ShutdownReason::Interrupt
+    }
+}
+
 async fn run_server() -> anyhow::Result<()> {
     let cfg = Arc::new(Config::from_env()?);
     let db = Arc::new(Mutex::new(Db::new(&cfg.db_path)?));
@@ -154,9 +180,53 @@ async fn run_server() -> anyhow::Result<()> {
         "Sovereign Rust RAG Server listening on stdio"
     );
 
-    let stdin = io::stdin();
-    for line in stdin.lock().lines() {
-        let req_text = line?;
+    // Serialized JSON-RPC responses. A dedicated writer task drains this
+    // channel, so no two tasks can interleave bytes on stdout.
+    let (resp_tx, mut resp_rx) = mpsc::channel::<String>(64);
+
+    let writer_handle = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(frame) = resp_rx.recv().await {
+            if stdout.write_all(frame.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdout.write_all(b"\n").await.is_err() {
+                break;
+            }
+            let _ = stdout.flush().await;
+        }
+    });
+
+    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+
+    // Broadcast channel: one signal task fans out to every select that
+    // needs to preempt (outer loop + inner tools/call).
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<ShutdownReason>(1);
+    let shutdown_tx_sig = shutdown_tx.clone();
+    tokio::spawn(async move {
+        let reason = wait_for_shutdown_signal().await;
+        let _ = shutdown_tx_sig.send(reason);
+    });
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    let mut shutdown_rx_inner = shutdown_tx.subscribe();
+
+    loop {
+        let req_text = tokio::select! {
+            biased;
+            reason = shutdown_rx.recv() => {
+                match reason {
+                    Ok(r) => info!(?r, "Shutdown signal received"),
+                    Err(e) => info!(error = %e, "Shutdown channel closed"),
+                }
+                break;
+            }
+            line = stdin_lines.next_line() => match line? {
+                Some(t) if !t.trim().is_empty() => t,
+                Some(_) => continue,
+                None => break,
+            },
+        };
+
         let req: Value = match serde_json::from_str(&req_text) {
             Ok(v) => v,
             Err(e) => {
@@ -170,7 +240,7 @@ async fn run_server() -> anyhow::Result<()> {
                         "message": format!("Parse error: {e}")
                     }
                 });
-                println!("{resp}");
+                let _ = resp_tx.send(resp.to_string()).await;
                 continue;
             }
         };
@@ -196,7 +266,7 @@ async fn run_server() -> anyhow::Result<()> {
                     }
                 });
                 if !is_notification {
-                    println!("{resp}");
+                    let _ = resp_tx.send(resp.to_string()).await;
                 }
             }
             "notifications/initialized" => {
@@ -209,7 +279,7 @@ async fn run_server() -> anyhow::Result<()> {
                     "result": { "tools": list_tools() }
                 });
                 if !is_notification {
-                    println!("{resp}");
+                    let _ = resp_tx.send(resp.to_string()).await;
                 }
             }
             "tools/call" => {
@@ -222,13 +292,27 @@ async fn run_server() -> anyhow::Result<()> {
                 let client = Arc::clone(&client);
 
                 info!(tool = %tool_name, "Executing tool call");
+                let tool_name_log = tool_name.clone();
 
                 let handle =
                     tokio::spawn(
                         async move { call_tool(&tool_name, args, &cfg, &db, &client).await },
                     );
 
-                let resp = match handle.await {
+                // Inner select: a signal during a long tool call must not
+                // wait for the tool to finish. `break` exits the outer loop;
+                // any `spawn_blocking` DB work inside `call_tool` continues
+                // on the blocking pool and is drained when the runtime drops.
+                let handle_result = tokio::select! {
+                    biased;
+                    _ = shutdown_rx_inner.recv() => {
+                        info!(tool = %tool_name_log, "Shutdown signal during tool execution");
+                        break;
+                    }
+                    result = handle => result,
+                };
+
+                let resp = match handle_result {
                     Ok(Ok(result_text)) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -260,7 +344,7 @@ async fn run_server() -> anyhow::Result<()> {
                     }
                 };
                 if !is_notification {
-                    println!("{resp}");
+                    let _ = resp_tx.send(resp.to_string()).await;
                 }
             }
             other => {
@@ -276,13 +360,18 @@ async fn run_server() -> anyhow::Result<()> {
                             "message": format!("Method not found: {other}")
                         }
                     });
-                    println!("{resp}");
+                    let _ = resp_tx.send(resp.to_string()).await;
                 }
             }
         }
     }
 
-    info!("stdin closed; shutting down cleanly");
+    // Close the response channel; the writer task drains any remaining
+    // queued frames and exits, then we log shutdown stats.
+    drop(resp_tx);
+    let _ = writer_handle.await;
+
+    info!("Main loop exited; shutting down cleanly");
 
     // Emit final cache stats — exercises `stats()`, `len()`, `is_empty()`
     // (which would otherwise be dead code) and helps operators see whether
@@ -343,7 +432,7 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
 
     match command {
         Commands::CreateCollection(args) => {
-            let result = create_collection::create_collection(&db, args).await?;
+            let result = create_collection::create_collection(&db, args)?;
             println!("{result}");
         }
         Commands::IngestFile(args) => {
@@ -363,19 +452,19 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
             println!("{result}");
         }
         Commands::ListCollections => {
-            let result = list_collections::list_collections(&db).await?;
+            let result = list_collections::list_collections(&db)?;
             println!("{result}");
         }
         Commands::DeleteDocuments(args) => {
-            let result = delete_documents::delete_documents(&db, args).await?;
+            let result = delete_documents::delete_documents(&db, args)?;
             println!("{result}");
         }
         Commands::DeleteCollection(args) => {
-            let result = delete_collection::delete_collection(&db, args).await?;
+            let result = delete_collection::delete_collection(&db, args)?;
             println!("{result}");
         }
         Commands::EnableRescore(args) => {
-            let result = enable_rescore::enable_rescore(&db, args).await?;
+            let result = enable_rescore::enable_rescore(&db, args)?;
             println!("{result}");
         }
         Commands::ClearCache => {
@@ -390,11 +479,11 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
         // unreachable but must exist to keep the match exhaustive.
         Commands::Config => unreachable!("Commands::Config handled by early return"),
         Commands::RollbackDocument(args) => {
-            let result = rollback_document::rollback_document(&db, args).await?;
+            let result = rollback_document::rollback_document(&db, args)?;
             println!("{result}");
         }
         Commands::PruneGenerations(args) => {
-            let result = prune_generations::prune_generations(&db, args).await?;
+            let result = prune_generations::prune_generations(&db, args)?;
             println!("{result}");
         }
     }

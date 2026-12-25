@@ -2,8 +2,8 @@ use clap::Args;
 use serde::Deserialize;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
-use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::chunker::chunk_text_exact;
@@ -35,14 +35,14 @@ pub async fn add_documents(
     }
 
     {
-        let db_guard = db.lock().await;
+        let db_guard = crate::db::lock_db(db)?;
         db_guard.insert_collection(&args.collection)?;
         db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
     }
 
     // One query for every id — instead of a lock+query per document.
     let existing = {
-        let db_guard = db.lock().await;
+        let db_guard = crate::db::lock_db(db)?;
         db_guard.existing_doc_ids(&args.collection, &args.ids)?
     };
 
@@ -100,13 +100,15 @@ pub async fn add_documents(
         .map(|((doc_id, chunks), embs)| (doc_id, chunks, embs))
         .collect();
 
-    {
-        let mut db_guard = db.lock().await;
-        db_guard.replace_chunks_batch(&args.collection, &insert_data)?;
-    }
+    let total_chunks: usize = insert_data.iter().map(|(_, c, _)| c.len()).sum();
+
+    let collection_c = args.collection.clone();
+    crate::db::run_db(db, move |locked| {
+        locked.replace_chunks_batch(&collection_c, &insert_data)
+    })
+    .await?;
 
     let elapsed = t0.elapsed();
-    let total_chunks: usize = insert_data.iter().map(|(_, c, _)| c.len()).sum();
 
     let mut msg = format!(
         "✓ Indexed {} chunks in '{}' in {}.",

@@ -2,7 +2,7 @@ use crate::db::Db;
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 #[derive(Debug, Deserialize, Args)]
 pub struct PruneGenerationsArgs {
@@ -14,11 +14,11 @@ pub struct PruneGenerationsArgs {
     pub keep_last: i64,
 }
 
-pub async fn prune_generations(
+pub fn prune_generations(
     db: &Arc<Mutex<Db>>,
     args: PruneGenerationsArgs,
 ) -> anyhow::Result<String> {
-    let mut db_guard = db.lock().await;
+    let mut db_guard = crate::db::lock_db(db)?;
     let deleted = db_guard.prune_generations(&args.collection, args.keep_last)?;
     Ok(format!(
         "✓ Pruned {deleted} old generation(s) from '{}' (kept last {} + active per document).",

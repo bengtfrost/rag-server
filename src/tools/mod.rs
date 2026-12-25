@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 use crate::config::Config;
 use crate::db::Db;
@@ -206,14 +206,14 @@ pub async fn call_tool(
             let args: create_collection::CreateCollectionArgs = serde_json::from_value(args)
                 .map_err(|e| anyhow::anyhow!(
                     "Invalid arguments for 'create_collection'. Expected {{ name: string }}. Error: {e}"))?;
-            create_collection::create_collection(db, args).await
+            create_collection::create_collection(db, args)
         }
         "enable_rescore" => {
             let args: enable_rescore::EnableRescoreArgs =
                 serde_json::from_value(args).map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'enable_rescore'. Error: {e}")
                 })?;
-            enable_rescore::enable_rescore(db, args).await
+            enable_rescore::enable_rescore(db, args)
         }
         "ingest_file" => {
             let args: ingest_file::IngestFileArgs = serde_json::from_value(args)
@@ -239,20 +239,20 @@ pub async fn call_tool(
                 .map_err(|e| anyhow::anyhow!("Invalid arguments for 'query'. Error: {e}"))?;
             query::query(db, cfg, client, args).await
         }
-        "list_collections" => list_collections::list_collections(db).await,
+        "list_collections" => list_collections::list_collections(db),
         "delete_documents" => {
             let args: delete_documents::DeleteDocumentsArgs = serde_json::from_value(args)
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'delete_documents'. Error: {e}")
                 })?;
-            delete_documents::delete_documents(db, args).await
+            delete_documents::delete_documents(db, args)
         }
         "delete_collection" => {
             let args: delete_collection::DeleteCollectionArgs = serde_json::from_value(args)
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'delete_collection'. Error: {e}")
                 })?;
-            delete_collection::delete_collection(db, args).await
+            delete_collection::delete_collection(db, args)
         }
         "clear_cache" => {
             crate::cache::QUERY_CACHE.clear();
@@ -264,14 +264,14 @@ pub async fn call_tool(
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'rollback_document'. Error: {e}")
                 })?;
-            rollback_document::rollback_document(db, args).await
+            rollback_document::rollback_document(db, args)
         }
         "prune_generations" => {
             let args: prune_generations::PruneGenerationsArgs = serde_json::from_value(args)
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'prune_generations'. Error: {e}")
                 })?;
-            prune_generations::prune_generations(db, args).await
+            prune_generations::prune_generations(db, args)
         }
         _ => Err(anyhow::anyhow!("Unknown tool: {name}")),
     }

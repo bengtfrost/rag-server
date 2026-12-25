@@ -1,7 +1,7 @@
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 use tracing::debug;
 
 use crate::cache::{CacheKey, CachedQueryResult, QUERY_CACHE};
@@ -118,10 +118,7 @@ pub async fn query(
     }
 
     debug!("{} candidates fetched, fetching text...", chunk_ids.len());
-    let doc_map = {
-        let db_guard = db.lock().await;
-        db_guard.get_chunk_texts(&chunk_ids)?
-    };
+    let doc_map = crate::db::run_db(db, move |locked| locked.get_chunk_texts(&chunk_ids)).await?;
 
     let doc_texts: Vec<String> = doc_map.iter().map(|(_, text, _)| text.clone()).collect();
 
@@ -200,40 +197,49 @@ async fn run_search(
     query_emb: &[f32],
     optimized_query: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let db_guard = db.lock().await;
+    let hybrid = args.hybrid;
+    let collection = args.collection.clone();
+    let vector_weight = args.vector_weight;
+    let bm25_weight = args.bm25_weight;
+    let rerank_candidates = cfg.rerank_candidates;
+    let oversample = cfg.rescore_oversample;
+    let emb = query_emb.to_vec();
+    let query = optimized_query.to_string();
 
-    let chunk_ids: Vec<String> = if args.hybrid {
+    if hybrid {
         debug!(
             "Using hybrid search with weights {} / {}",
-            args.vector_weight, args.bm25_weight
+            vector_weight, bm25_weight
         );
-        db_guard
-            .hybrid_search(
-                &args.collection,
-                query_emb.to_vec(),
-                optimized_query,
-                cfg.rerank_candidates * 2,
-                args.vector_weight,
-                args.bm25_weight,
-                cfg.rescore_oversample,
-            )?
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect()
-    } else {
-        db_guard
-            .search(
-                &args.collection,
-                query_emb.to_vec(),
-                cfg.rerank_candidates,
-                cfg.rescore_oversample,
-            )?
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect()
-    };
+    }
 
-    Ok(chunk_ids)
+    let emb_h = emb.clone();
+
+    crate::db::run_db(db, move |locked| {
+        let ids: Vec<String> = if hybrid {
+            locked
+                .hybrid_search(
+                    &collection,
+                    emb_h,
+                    &query,
+                    rerank_candidates * 2,
+                    vector_weight,
+                    bm25_weight,
+                    oversample,
+                )?
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect()
+        } else {
+            locked
+                .search(&collection, emb, rerank_candidates, oversample)?
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect()
+        };
+        Ok(ids)
+    })
+    .await
 }
 
 #[cfg(test)]

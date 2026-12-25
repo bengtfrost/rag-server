@@ -1,8 +1,8 @@
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
-use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::chunker::chunk_text_exact;
@@ -62,7 +62,7 @@ pub async fn ingest_file(
     );
 
     {
-        let db_guard = db.lock().await;
+        let db_guard = crate::db::lock_db(db)?;
         db_guard.insert_collection(&args.collection)?;
         db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
         if db_guard.doc_exists(&args.collection, &doc_id)? && !args.force {
@@ -87,10 +87,13 @@ pub async fn ingest_file(
 
     let embeddings = get_embeddings(client, cfg, &chunks, &doc_id).await?;
 
-    {
-        let mut db_guard = db.lock().await;
-        db_guard.insert_chunks(&args.collection, &doc_id, &chunks, &embeddings)?;
-    }
+    let collection_c = args.collection.clone();
+    let doc_id_c = doc_id.clone();
+    let chunks = crate::db::run_db(db, move |locked| {
+        locked.insert_chunks(&collection_c, &doc_id_c, &chunks, &embeddings)?;
+        Ok(chunks)
+    })
+    .await?;
 
     let elapsed = t0.elapsed();
     let action = if args.force { "Re-indexed" } else { "Indexed" };

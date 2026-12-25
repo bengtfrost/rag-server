@@ -2,7 +2,7 @@ use crate::db::Db;
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 #[derive(Debug, Deserialize, Args)]
 pub struct EnableRescoreArgs {
@@ -10,11 +10,11 @@ pub struct EnableRescoreArgs {
     pub collection: String,
 }
 
-pub async fn enable_rescore(
+pub fn enable_rescore(
     db: &Arc<Mutex<Db>>,
     args: EnableRescoreArgs,
 ) -> anyhow::Result<String> {
-    let mut db_guard = db.lock().await;
+    let mut db_guard = crate::db::lock_db(db)?;
     let was_enabled = db_guard.is_rescore_enabled(&args.collection)?;
     db_guard.enable_rescore(&args.collection)?;
     let verb = if was_enabled {

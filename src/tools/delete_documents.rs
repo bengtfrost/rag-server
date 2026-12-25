@@ -3,7 +3,7 @@ use clap::Args;
 use serde::Deserialize;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 #[derive(Debug, Deserialize, Args)]
 pub struct DeleteDocumentsArgs {
@@ -13,11 +13,11 @@ pub struct DeleteDocumentsArgs {
     pub ids: Vec<String>,
 }
 
-pub async fn delete_documents(
+pub fn delete_documents(
     db: &Arc<Mutex<Db>>,
     args: DeleteDocumentsArgs,
 ) -> anyhow::Result<String> {
-    let db_guard = db.lock().await;
+    let db_guard = crate::db::lock_db(db)?;
 
     if !db_guard.collection_exists(&args.collection)? {
         return Err(anyhow::anyhow!(

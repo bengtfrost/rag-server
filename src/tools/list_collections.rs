@@ -1,9 +1,9 @@
 use crate::db::{CollectionInfo, Db};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
-pub async fn list_collections(db: &Arc<Mutex<Db>>) -> anyhow::Result<String> {
-    let db_guard = db.lock().await;
+pub fn list_collections(db: &Arc<Mutex<Db>>) -> anyhow::Result<String> {
+    let db_guard = crate::db::lock_db(db)?;
     let collections = db_guard.list_collections()?;
     if collections.is_empty() {
         return Ok("No collections yet.".to_string());

@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.0.0
+
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -413,7 +413,7 @@ Index a single file into a collection.
 
 > **Tip:** `--force` stages a new *generation* of chunks for that document and flips the active pointer. The previous generation stays in the DB — invisible to search, available via `rollback-document`. Without `--force` the ingest is a no-op if the document is already present.
 
-> **doc_id note (v3.0.0):** `ingest_file` uses whatever `--file-path` you pass (or an explicit `--document-id` if supplied) as the `doc_id` — verbatim, not canonicalised. `ingest_directory` (v3.0.0+) uses paths **relative to `--directory-path`**. If you ingest the same file through both tools, use consistent paths — otherwise you will get duplicate docs for the same file. To migrate a v2.9.x collection, `delete-collection` + re-ingest.
+> **doc_id note (v3.0.0):** `ingest_file` uses an explicit `--document-id` verbatim if supplied; otherwise `doc_id` is derived from `--file-path` via `std::path::absolute(...).to_lowercase()` (absolute, case-folded). `ingest_directory` (v3.0.0+) uses paths **relative to `--directory-path`**, case-preserved. If you ingest the same file through both tools, use consistent paths — otherwise you will get duplicate docs for the same file. To migrate a v2.9.x collection, `delete-collection` + re-ingest.
 
 ### 📚 Ingesting directories — `ingest-directory`
 
@@ -636,7 +636,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | Stage            | Description                                                                                                                                            |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Preflight**    | Verifies base images and `vec0.so` download URLs (since v2.6.0: the PhotoStructure npm tarball). Fails fast before the ~15 min build.                  |
-| **Lint**         | `cargo fmt --all --check` and `cargo clippy --all-targets -- -W clippy::pedantic -A clippy::module_name_repetitions -D warnings`. Warnings are errors. |
+| **Lint**         | `cargo fmt --all --check` and `cargo clippy --all-targets -- -W clippy::pedantic -D warnings`. Warnings are errors.                                    | 
 | **Build & Push** | Multi-stage `Containerfile` based on **Debian Trixie**. Builds multi-arch Rust binary and pushes to GHCR.                                              |
 | **Smoke Tests**  | Pulls `sha-<commit>` tag and asserts **output**, not just exit code.                                                                                   |
 | **Cleanup**      | Weekly. Keeps the 10 most recent tagged images, protects `latest` and `vX.Y.Z`.                                                                        |
@@ -654,7 +654,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.0.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.1.0`).                    |
 
 ### How to use the container
 
@@ -663,7 +663,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.0.0
+docker pull ghcr.io/bengtfrost/rag-server:v3.1.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -675,6 +675,119 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.1.0 — 2026-12-25
+
+An audit-driven optimization pass addressing concurrency, memory, and
+correctness findings from a full-source review. **No breaking changes**
+— all CLI flags, MCP tool schemas, and database layouts are unchanged.
+
+**50 tests pass** (up from 39), and `cargo clippy --all-targets -- -W clippy::pedantic`
+is clean.
+
+#### Performance
+
+- **Prepared statements for chunk staging.** `stage_chunks_inner` now
+  uses `prepare_cached` for the `docs` / `vectors` / `vectors_coarse`
+  inserts instead of re-parsing the SQL on every chunk in a bulk ingest.
+- **Blocking DB work offloaded to `spawn_blocking`.** A new `run_db`
+  helper wraps `std::sync::Mutex` acquisition inside
+  `tokio::task::spawn_blocking`, so slow `rusqlite` calls (search,
+  hybrid search, `insert_chunks`, `replace_chunks_batch`,
+  `get_chunk_texts`) no longer block Tokio worker threads under
+  concurrent load.
+- **`Db` mutex switched from `tokio::sync::Mutex` to `std::sync::Mutex`.**
+  A new `lock_db` helper converts poison (a prior panic while holding
+  the lock) into an `anyhow::Error` rather than panicking the caller's
+  thread. Seven tool functions that had only been `async` to `.await`
+  the old lock became sync — `cargo clippy -- -W clippy::pedantic`
+  had been flagging them as `unused_async`.
+- **Collection-scoped cache invalidation.** The 8 mutation methods
+  (`insert_chunks`, `replace_chunks_batch`, `delete_documents`,
+  `delete_collection`, `clear_collection`, `enable_rescore`,
+  `rollback_document`, `prune_generations`) now call
+  `QUERY_CACHE.invalidate_collection(name)` instead of
+  `QUERY_CACHE.clear()`. A write to collection B no longer wipes cached
+  queries for collection A. The `clear_cache` MCP tool still does the
+  intentional global wipe.
+- **Semaphore permit scoped to HTTP only.** `ingest_directory`'s Phase
+  2 now holds its `RAG_MAX_CONCURRENT_FILES` permit only around the
+  embedding HTTP call, not across the SQLite write. SQLite lock
+  contention no longer throttles outbound embedding throughput.
+
+#### Reliability
+
+- **Embedding response validation.** `get_embeddings` now checks the
+  returned vector count matches the batch size (a truncated response
+  would otherwise silently misalign chunks and vectors) and validates
+  that response `index` fields form a 0..n-1 permutation (or are
+  uniformly absent). Rejects mixed presence, gaps, and duplicates.
+- **Serialized JSON-RPC stdout.** Responses go through a bounded
+  `tokio::sync::mpsc::channel(64)` drained by a dedicated writer task.
+  Future concurrent tool execution can no longer interleave bytes on
+  the JSON-RPC transport.
+- **Async stdin.** The main loop now uses
+  `BufReader::new(tokio::io::stdin()).lines()` instead of the blocking
+  `std::io::stdin().lock().lines()`.
+- **Graceful SIGINT/SIGTERM shutdown.** A broadcast channel fans the
+  signal out to both the outer stdin loop and the inner `tools/call`
+  await — a signal during a long tool call exits without waiting for it
+  to complete.
+- **`to_similarity` epsilon floor.** Hybrid-search min-max normalization
+  now treats ranges below `1e-8` as "all tied" (all → 1.0). Two cosine
+  distances differing by 1e-12 no longer produce a NaN or unstable 0/1
+  split.
+- **Empty-line stdin skip.** Whitespace-only lines on stdin are now
+  skipped silently rather than being sent to the JSON parser as a
+  `-32700` parse error.
+
+#### Structural
+
+- **`db.rs` split into 6 submodules** — `db/mod.rs`,
+  `db/collection.rs`, `db/rescore.rs`, `db/search.rs`,
+  `db/versioning.rs`, `db/tests.rs`. `Db`'s inherent `impl` blocks work
+  across modules in the same crate, so no call sites changed. The only
+  visibility change is `query_rescore_enabled` → `pub(super)`.
+- **`uninlined_format_args` fixed** in the embedding-batch validation
+  error message.
+
+#### CI
+
+- **CI clippy allowance dropped.** The lint step no longer needs
+  `-A clippy::module_name_repetitions` — the crate is now clean under
+  strict `-W clippy::pedantic` with no `-A` allowances. `-D warnings` is
+  still in place.
+
+#### Docs
+
+- **`env.example`:** fixed a double-comment typo (`# # Max parallel…`)
+  on the `RAG_MAX_CONCURRENT_REQUESTS` line.
+- **`README.md`:** corrected the `ingest_file` doc_id note — `--file-path`
+  is canonicalised via `std::path::absolute(...).to_lowercase()`, not used 
+  verbatim; only an explicit `--document-id` is verbatim.  
+
+#### Tests
+
+50 total, up from 39:
+
+- +1 cache — `invalidate_collection_preserves_other_collections`
+- +1 embedder — `embedding_batch_count_mismatch_errors`
+- +4 embedder — `valid_index_permutation_passes`,
+  `non_contiguous_indices_error`, `missing_indices_pass`,
+  `mixed_index_presence_errors`
+- +1 embedder integration — `get_embeddings_rejects_truncated_response`
+  (raw TCP listener; no new dependencies)
+- +2 db — `rescore_on_empty_collection_returns_empty`,
+  `concurrent_insert_chunks_no_duplicate_active`
+- +2 db — `near_identical_scores_are_treated_as_tied`,
+  `single_element_is_perfect_match`
+
+#### Toolchain
+
+- Rust 1.101.0 required (MSRV bump from 1.100). `Cargo.lock` updated
+  via `cargo update` (semver-compatible).
+
+---
 
 ### v3.0.0 — 2026-12-19
 

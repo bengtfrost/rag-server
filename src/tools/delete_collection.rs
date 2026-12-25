@@ -2,7 +2,7 @@ use crate::db::Db;
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 #[derive(Debug, Deserialize, Args)]
 pub struct DeleteCollectionArgs {
@@ -10,11 +10,11 @@ pub struct DeleteCollectionArgs {
     pub name: String,
 }
 
-pub async fn delete_collection(
+pub fn delete_collection(
     db: &Arc<Mutex<Db>>,
     args: DeleteCollectionArgs,
 ) -> anyhow::Result<String> {
-    let db_guard = db.lock().await;
+    let db_guard = crate::db::lock_db(db)?;
 
     if !db_guard.collection_exists(&args.name)? {
         return Err(anyhow::anyhow!(

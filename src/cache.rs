@@ -217,6 +217,18 @@ impl QueryCache {
         self.inner.clear();
     }
 
+    /// Remove cached entries only for `collection`, leaving other
+    /// collections' cached entries intact. Used by db.rs mutation
+    /// methods instead of `clear()` so a write to collection B does
+    /// not wipe cached queries for an unaffected collection A.
+    ///
+    /// `clear()` remains reserved for the explicit `clear_cache` MCP
+    /// tool, which is the one intentional global wipe.
+    pub fn invalidate_collection(&self, collection: &str) {
+        self.inner
+            .retain(|key, _| key.collection.as_str() != collection);
+    }
+
     pub fn len(&self) -> usize {
         self.inner.len()
     }
@@ -363,6 +375,29 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         cache.insert(key("c"), result("3"));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn invalidate_collection_preserves_other_collections() {
+        let cache = QueryCache::new(60);
+        let a1 = CacheKey::new("coll_a", "q1", false, 0.7, 0.3, 15, 8, "m");
+        let a2 = CacheKey::new("coll_a", "q2", false, 0.7, 0.3, 15, 8, "m");
+        let b1 = CacheKey::new("coll_b", "q1", false, 0.7, 0.3, 15, 8, "m");
+        cache.insert(a1.clone(), result("a1"));
+        cache.insert(a2.clone(), result("a2"));
+        cache.insert(b1.clone(), result("b1"));
+
+        cache.invalidate_collection("coll_a");
+
+        // coll_a entries are gone...
+        assert!(cache.get(&a1).is_none());
+        assert!(cache.get(&a2).is_none());
+        // ...but coll_b survives
+        let got = cache
+            .get(&b1)
+            .expect("coll_b entry must survive invalidation");
+        assert_eq!(got.chunk_ids, vec!["b1".to_string()]);
         assert_eq!(cache.len(), 1);
     }
 

@@ -1,8 +1,8 @@
 [package]
 name = "rag-server-mcp"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 description = "Sovereign, high-performance RAG MCP server written in Rust for local code and legal search."
 license = "MIT"
 repository = "https://github.com/bengtfrost/rag-server"
@@ -19,6 +19,7 @@ tokio = { version = "1", features = [
   "net",
   "fs",
   "io-util",
+  "io-std",
   "time",
   "signal",
   "sync",

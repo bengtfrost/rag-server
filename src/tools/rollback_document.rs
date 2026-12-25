@@ -2,7 +2,7 @@ use crate::db::Db;
 use clap::Args;
 use serde::Deserialize;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 #[derive(Debug, Deserialize, Args)]
 pub struct RollbackDocumentArgs {
@@ -16,11 +16,11 @@ pub struct RollbackDocumentArgs {
     pub generation: Option<i64>,
 }
 
-pub async fn rollback_document(
+pub fn rollback_document(
     db: &Arc<Mutex<Db>>,
     args: RollbackDocumentArgs,
 ) -> anyhow::Result<String> {
-    let mut db_guard = db.lock().await;
+    let mut db_guard = crate::db::lock_db(db)?;
     let target = db_guard.rollback_document(&args.collection, &args.parent_id, args.generation)?;
     Ok(format!(
         "✓ Rolled back '{}' in '{}' to generation {}.",
