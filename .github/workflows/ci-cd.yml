@@ -28,8 +28,8 @@ jobs:
     steps:
       - name: Verify builder base image exists
         run: |
-          docker pull rust:1.101.0-slim-trixie >/dev/null
-          echo "✓ rust:1.101.0-slim-trixie available"
+          docker pull rust:1.100.1-slim-trixie >/dev/null
+          echo "✓ rust:1.100.1-slim-trixie available"
       - name: Verify runtime base image exists
         run: |
           docker pull debian:trixie-slim >/dev/null
@@ -157,6 +157,15 @@ jobs:
           sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify Rust 1.101.0 toolchain is published
+        run: |
+          url="https://static.rust-lang.org/dist/channel-rust-1.101.0.toml"
+          if ! curl -fsSL --max-time 30 -o /dev/null "$url"; then
+            echo "::error::Rust 1.101.0 not available at $url"
+            exit 1
+          fi
+          echo "✓ Rust 1.101.0 toolchain published"
 
   smoke-test:
     needs: [build, lint]

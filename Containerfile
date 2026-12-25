@@ -3,7 +3,16 @@
 # =============================================================================
 # Stage 1: Builder — compile the Rust binary for the target architecture
 # =============================================================================
-FROM rust:1.101.0-slim-trixie AS builder
+# Docker Hub has not yet published rust:1.101.0-slim-trixie (Rust 1.101.0 was
+# released 2026-12-24; official image tags lag the rustup release by a few
+# days). Base on the latest published slim-trixie image and install the exact
+# toolchain via rustup (rustup is present in the official rust image). Once
+# rust:1.101.0-slim-trixie appears on Docker Hub, switch back to it and drop
+# the rustup lines below.
+FROM rust:1.100.1-slim-trixie AS builder
+
+RUN rustup toolchain install 1.101.0 --profile minimal \
+    && rustup default 1.101.0
 
 # Build dependencies:
 #   build-essential  → cc/ld for openssl-sys and the `cc` crate
