@@ -2,7 +2,14 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use super::Db;
+use super::collection::delete_vectors_by_ids;
 use crate::cache::QUERY_CACHE;
+
+/// Escape characters that are significant in the composite chunk id
+/// `{collection}:{parent_id}_g{generation}_ch{i}`.
+fn escape_id_part(part: &str) -> String {
+    part.replace('%', "%25").replace(':', "%3A")
+}
 
 impl Db {
     // ===== CHUNK METHODS =====
@@ -118,6 +125,7 @@ impl Db {
         if keep_last < 1 {
             anyhow::bail!("keep_last must be >= 1 (got {keep_last})");
         }
+        self.require_collection(collection)?;
 
         let tx = self.conn.transaction()?;
 
@@ -168,17 +176,7 @@ impl Db {
                 if ids.is_empty() {
                     continue;
                 }
-                let ph = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-                let param_refs: Vec<&dyn rusqlite::ToSql> =
-                    ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-                tx.execute(
-                    &format!("DELETE FROM vectors WHERE id IN ({ph})"),
-                    rusqlite::params_from_iter(param_refs.clone()),
-                )?;
-                tx.execute(
-                    &format!("DELETE FROM vectors_coarse WHERE id IN ({ph})"),
-                    rusqlite::params_from_iter(param_refs),
-                )?;
+                delete_vectors_by_ids(&tx, &ids)?;
                 tx.execute(
                     "DELETE FROM docs
                      WHERE collection = ? AND parent_id = ? AND generation = ?",
@@ -228,7 +226,15 @@ impl Db {
             // of the same parent never collide on `docs.id` (the TEXT primary
             // key). Old pre-v2.9.0 chunks keep their `_ch{i}` format and work
             // unchanged — the `active=1` filter doesn't care about ID shape.
-            let chunk_id = format!("{collection}:{parent_id}_g{generation}_ch{i}");
+            //
+            // Percent-escape `%` and `:` in both components so a collection
+            // or parent_id containing `:` cannot make two different
+            // (collection, parent_id) pairs produce the same composite id.
+            let chunk_id = format!(
+                "{}:{}_g{generation}_ch{i}",
+                escape_id_part(collection),
+                escape_id_part(parent_id)
+            );
             let emb_json = serde_json::to_string(emb)?;
             doc_stmt.execute(params![
                 chunk_id, collection, text, parent_id, i as i64, generation

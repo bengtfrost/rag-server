@@ -38,9 +38,7 @@ impl Db {
     /// with a Rust loop: `SELECT id, embedding FROM vectors WHERE collection = ?`
     /// then per-row `INSERT … VALUES (?1, ?2, vec_quantize_int8(?3))`.
     pub fn enable_rescore(&mut self, collection: &str) -> Result<()> {
-        if !self.collection_exists(collection)? {
-            anyhow::bail!("Collection '{collection}' does not exist");
-        }
+        self.require_collection(collection)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE collections SET rescore_enabled = 1 WHERE name = ?",

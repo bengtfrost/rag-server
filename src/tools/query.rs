@@ -23,17 +23,29 @@ pub struct QueryArgs {
     #[arg(long)]
     pub rerank_url: Option<String>,
     #[arg(long)]
+    #[serde(default)]
     pub hybrid: bool,
     #[arg(long, default_value = "0.7")]
+    #[serde(default = "default_vector_weight")]
     pub vector_weight: f64,
     #[arg(long, default_value = "0.3")]
+    #[serde(default = "default_bm25_weight")]
     pub bm25_weight: f64,
     #[arg(long)]
+    #[serde(default)]
     pub no_cache: bool,
 }
 
 fn default_top_k() -> usize {
     5
+}
+
+fn default_vector_weight() -> f64 {
+    0.7
+}
+
+fn default_bm25_weight() -> f64 {
+    0.3
 }
 
 /// Build a short, UTF-8-safe preview of the query for logging.
@@ -58,6 +70,35 @@ pub async fn query(
     client: &reqwest::Client,
     args: QueryArgs,
 ) -> anyhow::Result<String> {
+    let t0 = std::time::Instant::now();
+    let collection = args.collection.clone();
+    let result = query_inner(db, cfg, client, args).await;
+    debug!(
+        collection = %collection,
+        elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ok = result.is_ok(),
+        "query complete"
+    );
+    result
+}
+
+async fn query_inner(
+    db: &Arc<Mutex<Db>>,
+    cfg: &Config,
+    client: &reqwest::Client,
+    args: QueryArgs,
+) -> anyhow::Result<String> {
+    if args.query.trim().is_empty() {
+        anyhow::bail!("Query must not be empty");
+    }
+
+    // Fail fast on an unknown collection before spending an expander/embed
+    // call or returning a misleading "Found nothing relevant."
+    {
+        let collection = args.collection.clone();
+        crate::db::run_db(db, move |locked| locked.require_collection(&collection)).await?;
+    }
+
     // Build the cache key from the *raw* query — before expansion and
     // before embedding. That ordering is what lets a cache hit skip
     // both HTTP calls (the embedding is the expensive one on a local
@@ -80,7 +121,11 @@ pub async fn query(
             let ids = run_search(db, cfg, &args, &query_emb, &optimized_query).await?;
             (ids, optimized_query, Some(expand_outcome))
         } else if let Some(cached) = QUERY_CACHE.get(&cache_key) {
-            debug!("Cache hit for query");
+            debug!(
+                collection = %args.collection,
+                query = %query_preview(&args.query),
+                "Cache hit for query"
+            );
             // Reuse the cached optimized_query for reranking. It is the
             // same query the expander produced when this entry was
             // created, so the reranker sees identical input — no
@@ -91,6 +136,11 @@ pub async fn query(
                 None,
             )
         } else {
+            debug!(
+                collection = %args.collection,
+                query = %query_preview(&args.query),
+                "Cache miss for query"
+            );
             let (optimized_query, expand_outcome) = expand_query(client, cfg, &args.query).await;
             let query_emb = embed_query(client, cfg, &optimized_query).await?;
             let ids = run_search(db, cfg, &args, &query_emb, &optimized_query).await?;
@@ -222,7 +272,7 @@ async fn run_search(
                     &collection,
                     emb_h,
                     &query,
-                    rerank_candidates * 2,
+                    rerank_candidates.saturating_mul(2),
                     vector_weight,
                     bm25_weight,
                     oversample,

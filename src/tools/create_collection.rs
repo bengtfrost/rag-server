@@ -16,27 +16,29 @@ pub struct CreateCollectionArgs {
     pub rescore: bool,
 }
 
-pub fn create_collection(
+pub async fn create_collection(
     db: &Arc<Mutex<Db>>,
     args: CreateCollectionArgs,
 ) -> anyhow::Result<String> {
-    let mut db_guard = crate::db::lock_db(db)?;
-    let existed = db_guard.collection_exists(&args.name)?;
-    db_guard.insert_collection(&args.name)?;
+    crate::db::run_db(db, move |db_guard| {
+        let existed = db_guard.collection_exists(&args.name)?;
+        db_guard.insert_collection(&args.name)?;
 
-    let state = if existed {
-        "already existed"
-    } else {
-        "is now ready"
-    };
+        let state = if existed {
+            "already existed"
+        } else {
+            "is now ready"
+        };
 
-    if args.rescore {
-        db_guard.enable_rescore(&args.name)?;
-        Ok(format!(
-            "Collection '{}' {state} (rescore enabled).",
-            args.name
-        ))
-    } else {
-        Ok(format!("Collection '{}' {state}.", args.name))
-    }
+        if args.rescore {
+            db_guard.enable_rescore(&args.name)?;
+            Ok(format!(
+                "Collection '{}' {state} (rescore enabled).",
+                args.name
+            ))
+        } else {
+            Ok(format!("Collection '{}' {state}.", args.name))
+        }
+    })
+    .await
 }

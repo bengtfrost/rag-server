@@ -29,6 +29,31 @@ pub use prune_generations::PruneGenerationsArgs;
 pub use query::QueryArgs;
 pub use rollback_document::RollbackDocumentArgs;
 
+/// Ensure the collection exists and record/warn about its chunk size.
+/// Runs the DB work on Tokio's blocking pool via [`crate::db::run_db`].
+pub(crate) async fn prepare_collection(
+    db: &Arc<Mutex<Db>>,
+    collection: String,
+    chunk_size: usize,
+) -> Result<()> {
+    crate::db::run_db(db, move |locked| {
+        locked.insert_collection(&collection)?;
+        locked.check_ingest_chunk_size(&collection, chunk_size)?;
+        Ok(())
+    })
+    .await
+}
+
+/// Human-readable duration used by ingest/query summaries.
+pub(crate) fn format_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
 pub fn list_tools() -> Vec<serde_json::Value> {
     vec![
         tool_descriptor(
@@ -206,14 +231,14 @@ pub async fn call_tool(
             let args: create_collection::CreateCollectionArgs = serde_json::from_value(args)
                 .map_err(|e| anyhow::anyhow!(
                     "Invalid arguments for 'create_collection'. Expected {{ name: string }}. Error: {e}"))?;
-            create_collection::create_collection(db, args)
+            create_collection::create_collection(db, args).await
         }
         "enable_rescore" => {
             let args: enable_rescore::EnableRescoreArgs =
                 serde_json::from_value(args).map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'enable_rescore'. Error: {e}")
                 })?;
-            enable_rescore::enable_rescore(db, args)
+            enable_rescore::enable_rescore(db, args).await
         }
         "ingest_file" => {
             let args: ingest_file::IngestFileArgs = serde_json::from_value(args)
@@ -245,14 +270,14 @@ pub async fn call_tool(
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'delete_documents'. Error: {e}")
                 })?;
-            delete_documents::delete_documents(db, args)
+            delete_documents::delete_documents(db, args).await
         }
         "delete_collection" => {
             let args: delete_collection::DeleteCollectionArgs = serde_json::from_value(args)
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'delete_collection'. Error: {e}")
                 })?;
-            delete_collection::delete_collection(db, args)
+            delete_collection::delete_collection(db, args).await
         }
         "clear_cache" => {
             crate::cache::QUERY_CACHE.clear();
@@ -264,15 +289,76 @@ pub async fn call_tool(
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'rollback_document'. Error: {e}")
                 })?;
-            rollback_document::rollback_document(db, args)
+            rollback_document::rollback_document(db, args).await
         }
         "prune_generations" => {
             let args: prune_generations::PruneGenerationsArgs = serde_json::from_value(args)
                 .map_err(|e| {
                     anyhow::anyhow!("Invalid arguments for 'prune_generations'. Error: {e}")
                 })?;
-            prune_generations::prune_generations(db, args)
+            prune_generations::prune_generations(db, args).await
         }
         _ => Err(anyhow::anyhow!("Unknown tool: {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Every tool's minimal schema-valid arguments object must deserialize
+    /// into its Args struct (MCP clients are only told about fields marked
+    /// `required` in the schema; optional fields rely on serde defaults).
+    #[test]
+    fn minimal_args_deserialize_per_schema() {
+        let cc: create_collection::CreateCollectionArgs =
+            serde_json::from_value(json!({"name": "c"})).unwrap();
+        assert!(!cc.rescore);
+
+        let er: enable_rescore::EnableRescoreArgs =
+            serde_json::from_value(json!({"collection": "c"})).unwrap();
+        assert_eq!(er.collection, "c");
+
+        let inf: ingest_file::IngestFileArgs =
+            serde_json::from_value(json!({"collection": "c", "file_path": "/tmp/f.txt"})).unwrap();
+        assert!(inf.document_id.is_none());
+        assert_eq!(inf.encoding, "utf-8");
+        assert!(!inf.force);
+
+        let ind: ingest_directory::IngestDirectoryArgs =
+            serde_json::from_value(json!({"collection": "c", "directory_path": "/tmp"})).unwrap();
+        assert!(ind.file_extensions.is_none());
+        assert!(!ind.no_recursive);
+
+        let ad: add_documents::AddDocumentsArgs =
+            serde_json::from_value(json!({"collection": "c", "ids": ["a"], "documents": ["t"]}))
+                .unwrap();
+        assert!(!ad.force);
+
+        let q: query::QueryArgs =
+            serde_json::from_value(json!({"collection": "c", "query": "hello"})).unwrap();
+        assert_eq!(q.top_k, 5);
+        assert!(!q.hybrid);
+        assert!((q.vector_weight - 0.7).abs() < f64::EPSILON);
+        assert!((q.bm25_weight - 0.3).abs() < f64::EPSILON);
+        assert!(!q.no_cache);
+        assert!(q.rerank_url.is_none());
+
+        let dd: delete_documents::DeleteDocumentsArgs =
+            serde_json::from_value(json!({"collection": "c", "ids": []})).unwrap();
+        assert_eq!(dd.ids, Vec::<String>::new());
+
+        let dc: delete_collection::DeleteCollectionArgs =
+            serde_json::from_value(json!({"name": "c"})).unwrap();
+        assert_eq!(dc.name, "c");
+
+        let rd: rollback_document::RollbackDocumentArgs =
+            serde_json::from_value(json!({"collection": "c", "parent_id": "p"})).unwrap();
+        assert!(rd.generation.is_none());
+
+        let pg: prune_generations::PruneGenerationsArgs =
+            serde_json::from_value(json!({"collection": "c"})).unwrap();
+        assert_eq!(pg.keep_last, 2);
     }
 }

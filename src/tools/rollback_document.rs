@@ -16,14 +16,18 @@ pub struct RollbackDocumentArgs {
     pub generation: Option<i64>,
 }
 
-pub fn rollback_document(
+pub async fn rollback_document(
     db: &Arc<Mutex<Db>>,
     args: RollbackDocumentArgs,
 ) -> anyhow::Result<String> {
-    let mut db_guard = crate::db::lock_db(db)?;
-    let target = db_guard.rollback_document(&args.collection, &args.parent_id, args.generation)?;
-    Ok(format!(
-        "✓ Rolled back '{}' in '{}' to generation {}.",
-        args.parent_id, args.collection, target
-    ))
+    crate::db::run_db(db, move |db_guard| {
+        db_guard.require_collection(&args.collection)?;
+        let target =
+            db_guard.rollback_document(&args.collection, &args.parent_id, args.generation)?;
+        Ok(format!(
+            "✓ Rolled back '{}' in '{}' to generation {}.",
+            args.parent_id, args.collection, target
+        ))
+    })
+    .await
 }

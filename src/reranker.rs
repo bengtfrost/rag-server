@@ -58,16 +58,7 @@ pub async fn rerank(
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("Missing 'results' in rerank response"))?;
 
-    let mut indexed = Vec::new();
-    for item in results {
-        let idx = item["index"]
-            .as_u64()
-            .ok_or_else(|| anyhow::anyhow!("Missing index"))? as usize;
-        let score = item["relevance_score"]
-            .as_f64()
-            .ok_or_else(|| anyhow::anyhow!("Missing relevance_score"))?;
-        indexed.push((idx, score));
-    }
+    let mut indexed = parse_ranked_results(results, documents.len())?;
 
     indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     // `>` — a score exactly equal to `rerank_min_score` is dropped. The
@@ -85,4 +76,83 @@ pub async fn rerank(
         cfg.rerank_min_score
     );
     Ok(filtered)
+}
+
+/// Parse the `results` array from a rerank response into `(document
+/// index, score)` pairs, rejecting entries that cannot safely be used to
+/// index the candidate list: missing/non-integer indices, indices outside
+/// `0..num_docs`, duplicate indices, and missing/non-finite scores.
+///
+/// Previously an out-of-range index slipped through and was silently
+/// dropped later by `doc_map.get(*idx)`, and duplicates could appear
+/// twice in the final results.
+fn parse_ranked_results(
+    results: &[serde_json::Value],
+    num_docs: usize,
+) -> anyhow::Result<Vec<(usize, f64)>> {
+    let mut seen = vec![false; num_docs];
+    let mut indexed = Vec::with_capacity(results.len());
+    for item in results {
+        let raw_idx = item["index"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("Missing or invalid 'index' in rerank response"))?;
+        let idx = usize::try_from(raw_idx)
+            .map_err(|_| anyhow::anyhow!("Rerank index {raw_idx} out of range"))?;
+        if idx >= num_docs {
+            anyhow::bail!("Rerank index {idx} out of range (document count: {num_docs})");
+        }
+        if seen[idx] {
+            anyhow::bail!("Duplicate rerank index {idx}");
+        }
+        seen[idx] = true;
+        let score = item["relevance_score"].as_f64().ok_or_else(|| {
+            anyhow::anyhow!("Missing or invalid 'relevance_score' in rerank response")
+        })?;
+        if !score.is_finite() {
+            anyhow::bail!("Non-finite relevance_score {score} at rerank index {idx}");
+        }
+        indexed.push((idx, score));
+    }
+    Ok(indexed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ranked_results;
+    use serde_json::json;
+
+    #[test]
+    fn parses_valid_results() {
+        let results = vec![
+            json!({"index": 2, "relevance_score": 0.9}),
+            json!({"index": 0, "relevance_score": 0.1}),
+        ];
+        let parsed = parse_ranked_results(&results, 3).unwrap();
+        assert_eq!(parsed, vec![(2, 0.9), (0, 0.1)]);
+    }
+
+    #[test]
+    fn rejects_out_of_range_index() {
+        let results = vec![json!({"index": 3, "relevance_score": 0.9})];
+        assert!(parse_ranked_results(&results, 3).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_index() {
+        let results = vec![
+            json!({"index": 1, "relevance_score": 0.9}),
+            json!({"index": 1, "relevance_score": 0.8}),
+        ];
+        assert!(parse_ranked_results(&results, 3).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_or_non_integer_index_and_score() {
+        let results = vec![json!({"index": -1, "relevance_score": 0.9})];
+        assert!(parse_ranked_results(&results, 3).is_err());
+        let results = vec![json!({"index": 0})];
+        assert!(parse_ranked_results(&results, 3).is_err());
+        let results = vec![json!({"index": 0, "relevance_score": null})];
+        assert!(parse_ranked_results(&results, 3).is_err());
+    }
 }

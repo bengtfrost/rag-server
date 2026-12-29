@@ -5,8 +5,9 @@ use serde::Deserialize;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Instant;
 use tokio::sync::Semaphore;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
 use crate::chunker::chunk_text_exact;
@@ -14,6 +15,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::embedder::get_embeddings;
 use crate::extractor::extract_text_from_file;
+use crate::tools::prepare_collection;
 
 /// Broad default covering prose, Rust, config, shell, and SQL — matching the
 /// "Legal & Code Intelligence" role. Extend with `--extensions py,go,...`
@@ -135,167 +137,175 @@ pub async fn ingest_directory(
         args.force
     );
 
-    {
-        let db_guard = crate::db::lock_db(db)?;
-        db_guard.insert_collection(&args.collection)?;
-        db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
-    }
+    let t0 = Instant::now();
+    prepare_collection(db, args.collection.clone(), cfg.chunk_size).await?;
 
-    // Phase 1 — extract + chunk (parallel across files; each file is
-    // independent, and both extract and chunk are CPU-bound). `par_iter`
-    // preserves input order in the collected `Vec`, so output ordering is
-    // unchanged. Per-file errors are captured as a friendly message rather
-    // than aborting the run.
     let root = Path::new(dir_path);
-    let prepared: Vec<(String, String, Vec<String>, Option<String>)> = files
-        .par_iter()
-        .map(|fp| {
-            let display_name = relative_display(root, fp);
-            // v3.0: doc_id is the path **relative to the ingest root**, not the
-            // absolute path. Previously:
-            //   let abs = std::path::absolute(fp)...;
-            //   let doc_id = abs.to_string_lossy().to_lowercase();
-            // That leaked the machine-specific absolute path into the DB and broke
-            // under directory moves. Re-ingest existing collections to pick up the
-            // new IDs; old docs remain with absolute-path IDs (see CHANGELOG).
-            //
-            // `display_name` is already relative to the walk root (see
-            // `relative_display`), stable across directory moves, and portable
-            // across machines. Case is preserved (no `.to_lowercase()`) so
-            // case-sensitive filesystems don't collide `Foo.txt` and `foo.txt`.
-            let doc_id = display_name.clone();
-
-            match extract_text_from_file(fp, Some(&args.encoding)) {
-                Ok(text) => match chunk_text_exact(
-                    &text,
-                    cfg.chunk_size,
-                    cfg.chunk_overlap,
-                    &cfg.tokenizer_path,
-                ) {
-                    Ok(chunks) => {
-                        debug!(
-                            "  Chunked: '{}' (doc_id='{}') → {} chunks",
-                            display_name,
-                            doc_id,
-                            chunks.len()
-                        );
-                        (display_name, doc_id, chunks, None)
-                    }
-                    Err(e) => {
-                        debug!("  Error chunking '{}': {}", display_name, e);
-                        (display_name, doc_id, Vec::new(), Some(e.to_string()))
-                    }
-                },
-                Err(e) => {
-                    debug!("  Error reading '{}': {}", display_name, e);
-                    (display_name, doc_id, Vec::new(), Some(e.to_string()))
-                }
-            }
-        })
-        .collect();
-
-    // Batched existence pre-check — one DB round-trip for the whole directory
-    // instead of one per file. A doc that appears between this check and the
-    // per-file task is simply re-indexed (`insert_chunks_inner` deletes old
-    // chunks first, so it's idempotent) — the only cost of that race is
-    // redundant embedding work, never a duplicate. If this query itself
-    // fails, the whole run aborts: DB errors on the read path are fatal, and
-    // failing here is preferable to embedding N files then discovering the
-    // DB is unreachable.
-    let existing: Arc<std::collections::HashSet<String>> = {
-        let all_ids: Vec<String> = prepared.iter().map(|(_, id, _, _)| id.clone()).collect();
-        let db_guard = crate::db::lock_db(db)?;
-        Arc::new(db_guard.existing_doc_ids(&args.collection, &all_ids)?)
-    };
-
-    // Phase 2 — embed + insert, capped by max_concurrent_files.
-    //
-    // The task's return type is `(String, anyhow::Result<(usize, String)>)` so
-    // the filename survives even when the work fails. Previously errors from
-    // get_embeddings / insert_chunks were reported as `✗ file: <error>`,
-    // losing which file actually failed.
     let sem = Arc::new(Semaphore::new(cfg.max_concurrent_files.max(1)));
-    let mut tasks: Vec<tokio::task::JoinHandle<(String, anyhow::Result<(usize, String)>)>> =
-        Vec::with_capacity(prepared.len());
+    // Process files in bounded batches so Phase 1's prepared vector and the
+    // number of concurrently-spawned tasks stay bounded for huge directories.
+    let batch_size = cfg.max_concurrent_files.saturating_mul(4).clamp(8, 64);
 
-    for (display_name, doc_id, chunks, err) in prepared {
-        let db = Arc::clone(db);
-        let cfg = cfg.clone();
-        let client = client.clone();
-        let sem = Arc::clone(&sem);
-        let existing = Arc::clone(&existing);
-        let collection = args.collection.clone();
-        let force = args.force;
-        tasks.push(tokio::spawn(async move {
-            let outcome: anyhow::Result<(usize, String)> = async {
-                if let Some(e) = err {
-                    return Ok((0, format!("error – {e}")));
-                }
-                if chunks.is_empty() {
-                    return Ok((0, "empty file".to_string()));
-                }
-                if existing.contains(&doc_id) && !force {
-                    return Ok((0, "already indexed".to_string()));
-                }
-
-                let embeddings = {
-                    let _permit = sem.acquire().await?;
-                    get_embeddings(&client, &cfg, &chunks, &doc_id).await?
-                };
-                let collection_c = collection.clone();
-                let doc_id_c = doc_id.clone();
-                let chunks = crate::db::run_db(&db, move |locked| {
-                    locked.insert_chunks(&collection_c, &doc_id_c, &chunks, &embeddings)?;
-                    Ok(chunks)
-                })
-                .await?;
-
-                let action = if force { "re-indexed" } else { "indexed" };
-                let noun = if chunks.len() == 1 {
-                    "segment"
-                } else {
-                    "segments"
-                };
-                Ok((
-                    chunks.len(),
-                    format!("{} {} {}", chunks.len(), noun, action),
-                ))
-            }
-            .await;
-
-            (display_name, outcome)
-        }));
-    }
-
-    let results = join_all(tasks).await;
     let mut result_lines = Vec::new();
     let mut total_segments = 0usize;
     let mut success_count = 0usize;
     let mut failure_count = 0usize;
 
-    for res in results {
-        match res {
-            Ok((filename, Ok((seg, msg)))) => {
-                total_segments += seg;
-                if seg > 0 {
-                    success_count += 1;
-                    result_lines.push(format!("  ✓ {filename}: {msg}"));
-                } else if msg.contains("already indexed") {
-                    success_count += 1;
-                    result_lines.push(format!("  ⚠ {filename}: {msg}"));
-                } else {
-                    // empty file / read error / chunking error — filename preserved
-                    failure_count += 1;
-                    result_lines.push(format!("  ✗ {filename}: {msg}"));
+    for file_batch in files.chunks(batch_size) {
+        // Phase 1 — extract + chunk (parallel across files; each file is
+        // independent, and both extract and chunk are CPU-bound). `par_iter`
+        // preserves input order in the collected `Vec`, so output ordering is
+        // unchanged. Per-file errors are captured as a friendly message rather
+        // than aborting the run.
+        let prepared: Vec<(String, String, Vec<String>, Option<String>)> = file_batch
+            .par_iter()
+            .map(|fp| {
+                let display_name = relative_display(root, fp);
+                // v3.0: doc_id is the path **relative to the ingest root**, not the
+                // absolute path. Previously:
+                //   let abs = std::path::absolute(fp)...;
+                //   let doc_id = abs.to_string_lossy().to_lowercase();
+                // That leaked the machine-specific absolute path into the DB and broke
+                // under directory moves. Re-ingest existing collections to pick up the
+                // new IDs; old docs remain with absolute-path IDs (see CHANGELOG).
+                //
+                // `display_name` is already relative to the walk root (see
+                // `relative_display`), stable across directory moves, and portable
+                // across machines. Case is preserved (no `.to_lowercase()`) so
+                // case-sensitive filesystems don't collide `Foo.txt` and `foo.txt`.
+                let doc_id = display_name.clone();
+
+                match extract_text_from_file(fp, Some(&args.encoding)) {
+                    Ok(text) => match chunk_text_exact(
+                        &text,
+                        cfg.chunk_size,
+                        cfg.chunk_overlap,
+                        &cfg.tokenizer_path,
+                    ) {
+                        Ok(chunks) => {
+                            debug!(
+                                "  Chunked: '{}' (doc_id='{}') → {} chunks",
+                                display_name,
+                                doc_id,
+                                chunks.len()
+                            );
+                            (display_name, doc_id, chunks, None)
+                        }
+                        Err(e) => {
+                            debug!("  Error chunking '{}': {}", display_name, e);
+                            (display_name, doc_id, Vec::new(), Some(e.to_string()))
+                        }
+                    },
+                    Err(e) => {
+                        debug!("  Error reading '{}': {}", display_name, e);
+                        (display_name, doc_id, Vec::new(), Some(e.to_string()))
+                    }
                 }
-            }
-            Ok((filename, Err(e))) => {
-                failure_count += 1;
-                result_lines.push(format!("  ✗ {filename}: {e}"));
-            }
-            Err(e) => {
-                failure_count += 1;
-                result_lines.push(format!("  ✗ task panic: {e}"));
+            })
+            .collect();
+
+        // Batched existence pre-check — one DB round-trip per batch instead
+        // of one per file. A doc that appears between this check and the
+        // per-file task is simply re-indexed (`insert_chunks` stages a new
+        // generation, so it's idempotent) — the only cost of that race is
+        // redundant embedding work, never a duplicate. If this query itself
+        // fails, the whole run aborts: DB errors on the read path are fatal,
+        // and failing here is preferable to embedding N files then discovering
+        // the DB is unreachable.
+        let existing: Arc<std::collections::HashSet<String>> = {
+            let all_ids: Vec<String> = prepared.iter().map(|(_, id, _, _)| id.clone()).collect();
+            let collection = args.collection.clone();
+            let set = crate::db::run_db(db, move |locked| {
+                locked.existing_doc_ids(&collection, &all_ids)
+            })
+            .await?;
+            Arc::new(set)
+        };
+
+        // Phase 2 — embed + insert, capped by max_concurrent_files.
+        //
+        // The task's return type is `(String, anyhow::Result<(usize, String)>)`
+        // so the filename survives even when the work fails. Previously errors
+        // from get_embeddings / insert_chunks were reported as
+        // `✗ file: <error>`, losing which file actually failed.
+        let mut tasks: Vec<tokio::task::JoinHandle<(String, anyhow::Result<(usize, String)>)>> =
+            Vec::with_capacity(prepared.len());
+
+        for (display_name, doc_id, chunks, err) in prepared {
+            let db = Arc::clone(db);
+            let cfg = cfg.clone();
+            let client = client.clone();
+            let sem = Arc::clone(&sem);
+            let existing = Arc::clone(&existing);
+            let collection = args.collection.clone();
+            let force = args.force;
+            tasks.push(tokio::spawn(async move {
+                let outcome: anyhow::Result<(usize, String)> = async {
+                    if let Some(e) = err {
+                        return Ok((0, format!("error – {e}")));
+                    }
+                    if chunks.is_empty() {
+                        return Ok((0, "empty file".to_string()));
+                    }
+                    if existing.contains(&doc_id) && !force {
+                        return Ok((0, "already indexed".to_string()));
+                    }
+
+                    let embeddings = {
+                        let _permit = sem.acquire().await?;
+                        get_embeddings(&client, &cfg, &chunks, &doc_id).await?
+                    };
+                    let collection_c = collection.clone();
+                    let doc_id_c = doc_id.clone();
+                    let chunks = crate::db::run_db(&db, move |locked| {
+                        locked.insert_chunks(&collection_c, &doc_id_c, &chunks, &embeddings)?;
+                        Ok(chunks)
+                    })
+                    .await?;
+
+                    let action = if force { "re-indexed" } else { "indexed" };
+                    let noun = if chunks.len() == 1 {
+                        "segment"
+                    } else {
+                        "segments"
+                    };
+                    Ok((
+                        chunks.len(),
+                        format!("{} {} {}", chunks.len(), noun, action),
+                    ))
+                }
+                .await;
+
+                (display_name, outcome)
+            }));
+        }
+
+        let results = join_all(tasks).await;
+
+        for res in results {
+            match res {
+                Ok((filename, Ok((seg, msg)))) => {
+                    total_segments += seg;
+                    if seg > 0 {
+                        success_count += 1;
+                        result_lines.push(format!("  ✓ {filename}: {msg}"));
+                    } else if msg.contains("already indexed") {
+                        success_count += 1;
+                        result_lines.push(format!("  ⚠ {filename}: {msg}"));
+                    } else {
+                        // empty file / read error / chunking error — filename preserved
+                        failure_count += 1;
+                        result_lines.push(format!("  ✗ {filename}: {msg}"));
+                    }
+                }
+                Ok((filename, Err(e))) => {
+                    failure_count += 1;
+                    result_lines.push(format!("  ✗ {filename}: {e}"));
+                }
+                Err(e) => {
+                    failure_count += 1;
+                    result_lines.push(format!("  ✗ task panic: {e}"));
+                }
             }
         }
     }
@@ -309,6 +319,17 @@ pub async fn ingest_directory(
     } else {
         format!("{success_count} of {} files indexed", files.len())
     };
+
+    let elapsed = t0.elapsed();
+    info!(
+        collection = %args.collection,
+        files = files.len(),
+        indexed = success_count,
+        failed = failure_count,
+        chunks = total_segments,
+        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        "ingest_directory complete"
+    );
 
     let summary = format!(
         "Directory indexing complete. {files_summary} · {total_segments} chunks · collection: '{}'",

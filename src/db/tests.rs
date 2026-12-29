@@ -374,3 +374,139 @@ fn concurrent_insert_chunks_no_duplicate_active() {
         .unwrap();
     assert_eq!(active_chunks, 2, "no duplicate active chunks");
 }
+
+#[test]
+fn delete_keeps_bm25_and_hybrid_working() {
+    let mut db = test_db();
+    db.insert_collection("c").unwrap();
+    insert_fake_chunks(&mut db, "c", "p", 2);
+    insert_fake_chunks(&mut db, "c", "q", 2);
+
+    db.delete_documents("c", &["p".to_string()]).unwrap();
+
+    let bm = db.bm25_search("c", "chunk", 10).unwrap();
+    assert_eq!(bm.len(), 2, "remaining doc chunks should still match BM25");
+    for (id, _) in &bm {
+        assert!(id.starts_with("c:q_"), "unexpected id after delete: {id}");
+    }
+
+    let hybrid = db
+        .hybrid_search("c", vec![0.1f32; 1024], "chunk", 10, 0.7, 0.3, 8)
+        .unwrap();
+    assert_eq!(hybrid.len(), 2);
+    for (id, _, _) in &hybrid {
+        assert!(id.starts_with("c:q_"), "unexpected id after delete: {id}");
+    }
+}
+
+#[test]
+fn legacy_fts_triggers_are_migrated_and_rebuilt() {
+    let mut db = test_db();
+    db.insert_collection("c").unwrap();
+    insert_fake_chunks(&mut db, "c", "p", 2);
+
+    {
+        let conn = db.test_conn();
+        conn.execute_batch(
+            "DROP TRIGGER docs_ad;
+             DROP TRIGGER docs_au;
+             CREATE TRIGGER docs_ad AFTER DELETE ON docs BEGIN
+                 DELETE FROM docs_fts WHERE rowid = old.rowid;
+             END;
+             CREATE TRIGGER docs_au AFTER UPDATE ON docs BEGIN
+                 DELETE FROM docs_fts WHERE rowid = old.rowid;
+                 INSERT INTO docs_fts(rowid, id, collection, text)
+                 VALUES (new.rowid, new.id, new.collection, new.text);
+             END;",
+        )
+        .unwrap();
+    }
+
+    ensure_fts_triggers(db.test_conn()).unwrap();
+
+    let sql: String = db
+        .test_conn()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'docs_ad'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(sql.contains("'delete'"), "old trigger not migrated: {sql}");
+
+    let res = db.bm25_search("c", "chunk", 10).unwrap();
+    assert_eq!(res.len(), 2, "rebuilt FTS index should find existing docs");
+}
+
+#[test]
+fn prune_and_rescore_require_existing_collection() {
+    let mut db = test_db();
+    assert!(db.require_collection("missing").is_err());
+    assert!(db.prune_generations("missing", 2).is_err());
+    assert!(db.enable_rescore("missing").is_err());
+}
+
+#[test]
+fn colon_in_collection_or_parent_does_not_collide_chunk_ids() {
+    let mut db = test_db();
+    db.insert_collection("a:b").unwrap();
+    db.insert_collection("a").unwrap();
+    insert_fake_chunks(&mut db, "a:b", "c", 1);
+    insert_fake_chunks(&mut db, "a", "b:c", 1);
+
+    let ids: Vec<String> = {
+        let mut s = db
+            .test_conn()
+            .prepare("SELECT id FROM docs ORDER BY id")
+            .unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(ids.len(), 2, "both docs should insert without PK collision");
+    assert!(ids.contains(&"a%3Ab:c_g1_ch0".to_string()));
+    assert!(ids.contains(&"a:b%3Ac_g1_ch0".to_string()));
+}
+
+#[test]
+fn chunked_in_lists_handle_more_than_sql_param_chunk() {
+    let mut db = test_db();
+    db.insert_collection("c").unwrap();
+    insert_fake_chunks(&mut db, "c", "d0", 1);
+    insert_fake_chunks(&mut db, "c", "d505", 1);
+    insert_fake_chunks(&mut db, "c", "d1104", 1);
+
+    let ids: Vec<String> = (0..1105).map(|i| format!("d{i}")).collect();
+    let found = db.existing_doc_ids("c", &ids).unwrap();
+    assert_eq!(found.len(), 3);
+    assert!(found.contains("d0"));
+    assert!(found.contains("d505"));
+    assert!(found.contains("d1104"));
+
+    // Insert > SQL_PARAM_CHUNK docs rows and verify get_chunk_texts chunks its
+    // IN list and still preserves the requested order.
+    {
+        let conn = db.test_conn();
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO docs (id, collection, text, parent_id, chunk_index, generation, active)
+                 VALUES (?1, 'c', ?2, 'bulk', ?3, 1, 1)",
+            )
+            .unwrap();
+        for i in 0..1105usize {
+            stmt.execute(rusqlite::params![
+                format!("c:bulk_g1_ch{i}"),
+                format!("txt i={i}"),
+                i as i64
+            ])
+            .unwrap();
+        }
+    }
+    let mut chunk_ids: Vec<String> = (0..1105).map(|i| format!("c:bulk_g1_ch{i}")).collect();
+    chunk_ids.reverse();
+    let got = db.get_chunk_texts(&chunk_ids).unwrap();
+    assert_eq!(got.len(), 1105);
+    assert_eq!(got[0].0, chunk_ids[0]);
+    assert_eq!(got[1104].0, chunk_ids[1104]);
+}

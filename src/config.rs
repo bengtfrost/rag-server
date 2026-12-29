@@ -239,7 +239,7 @@ impl Config {
         ));
         lines.push(fmt_line(
             "min_candidates",
-            &self.max_concurrent_requests.to_string(),
+            &self.rerank_min_candidates.to_string(),
             src("RAG_RERANK_MIN_CANDIDATES"),
         ));
 
@@ -350,6 +350,19 @@ impl Config {
         // every rescored query would come back empty. Hard-fail at startup.
         if self.rescore_oversample == 0 {
             bail!("RAG_RESCORE_OVERSAMPLE must be > 0 (got 0)");
+        }
+        // 0 silently returns "Found nothing relevant." for every query.
+        // Very large values overflow k * 2 / k as i64 and hit sqlite-vec
+        // errors; cap well above any realistic query while keeping the
+        // bound safely representable.
+        if self.rerank_candidates == 0 {
+            bail!("RAG_RERANK_K must be > 0 (got 0)");
+        }
+        if self.rerank_candidates > 10_000 {
+            bail!(
+                "RAG_RERANK_K must be <= 10000 (got {})",
+                self.rerank_candidates
+            );
         }
 
         // Valid but usually a mistake; the chunker still works, it just
@@ -568,5 +581,34 @@ impl Config {
             http_pool_max_idle_per_host: 10,
             http_pool_idle_timeout_secs: 30,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn describe_prints_rerank_min_candidates_not_max_concurrent_requests() {
+        let mut cfg = Config::test_default();
+        cfg.rerank_min_candidates = 7;
+        cfg.max_concurrent_requests = 9;
+        let out = cfg.describe();
+        let line = out
+            .lines()
+            .find(|l| l.contains("min_candidates"))
+            .expect("min_candidates line");
+        assert!(line.contains("= 7"), "unexpected line: {line}");
+    }
+
+    #[test]
+    fn validate_rejects_zero_and_huge_rerank_candidates() {
+        let mut cfg = Config::test_default();
+        cfg.rerank_candidates = 0;
+        assert!(cfg.validate().is_err());
+        cfg.rerank_candidates = 10_001;
+        assert!(cfg.validate().is_err());
+        cfg.rerank_candidates = 10_000;
+        assert!(cfg.validate().is_ok());
     }
 }

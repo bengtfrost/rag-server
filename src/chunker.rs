@@ -197,4 +197,21 @@ mod tests {
         let got = split_sentences_impl("");
         assert_eq!(got.len(), 0, "empty input should yield no sentences");
     }
+
+    #[test]
+    fn chunk_text_multibyte_near_boundaries_does_not_panic() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/tokenizer.json");
+        if !std::path::Path::new(path).is_file() {
+            return;
+        }
+        // Mixed multibyte sentences (Nordic letters, emoji) designed to put
+        // multibyte chars across any byte-offset boundary.
+        let text = "Åäö är fina. Emoji 😀 test! 日本語の文章。 ".repeat(40);
+        let chunks = super::chunk_text_exact(&text, 8, 2, path).unwrap();
+        assert_ne!(chunks, Vec::<String>::new());
+        for chunk in &chunks {
+            assert_ne!(chunk.as_str(), "");
+            assert!(std::str::from_utf8(chunk.as_bytes()).is_ok());
+        }
+    }
 }

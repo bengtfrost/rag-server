@@ -3,41 +3,47 @@ use rusqlite::params;
 use std::collections::HashMap;
 
 use super::Db;
+use super::SQL_PARAM_CHUNK;
 
 impl Db {
     pub fn get_chunk_texts(&self, chunk_ids: &[String]) -> Result<Vec<(String, String, String)>> {
         if chunk_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = chunk_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let query = format!("SELECT id, text, parent_id FROM docs WHERE id IN ({placeholders})");
-        let mut stmt = self.conn.prepare_cached(&query)?;
-        // Explicit `get::<_, String>` pins the tuple element types. Without
-        // the annotation, recent rustc infers `!` for unconstrained `Row::get`
-        // returns before it unifies with `by_id`'s `HashMap<String, (String,
-        // String, String)>`, then rejects `!: FromSql`. (Rust #156047 is the
-        // tracking issue; `method_call_on_diverging_inference_var` is the new
-        // lint that surfaces this.) Pre-existing callers that collect
-        // `query_map` output into a typed `Vec` never hit this — the HashMap
-        // path is what exposes it.
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk_ids.iter()), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
+        // Chunk the IN list to stay below SQLite's bind-variable limit for
+        // large shortlists / documents with thousands of chunks.
+        let mut by_id: HashMap<String, (String, String, String)> = HashMap::new();
+        for chunk in chunk_ids.chunks(SQL_PARAM_CHUNK) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let query =
+                format!("SELECT id, text, parent_id FROM docs WHERE id IN ({placeholders})");
+            let mut stmt = self.conn.prepare_cached(&query)?;
+            // Explicit `get::<_, String>` pins the tuple element types. Without
+            // the annotation, recent rustc infers `!` for unconstrained `Row::get`
+            // returns before it unifies with `by_id`'s `HashMap<String, (String,
+            // String, String)>`, then rejects `!: FromSql`. (Rust #156047 is the
+            // tracking issue; `method_call_on_diverging_inference_var` is the new
+            // lint that surfaces this.) Pre-existing callers that collect
+            // `query_map` output into a typed `Vec` never hit this — the HashMap
+            // path is what exposes it.
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let row = row?;
+                by_id.insert(row.0.clone(), row);
+            }
+        }
         // SQLite's `WHERE id IN (...)` returns rows in index/key order, not
         // in the order the IDs appear in the argument list. Every caller
         // expects the returned Vec to preserve chunk_ids order — without
         // this reorder, `query` on a small collection (where reranking is
         // skipped) renders results in doc-id order, which looks unrelated
         // to similarity. Pre-existing bug, not new in 2.6.0.
-        let mut by_id: HashMap<String, (String, String, String)> = HashMap::new();
-        for row in rows {
-            let row = row?;
-            by_id.insert(row.0.clone(), row);
-        }
         Ok(chunk_ids.iter().filter_map(|id| by_id.remove(id)).collect())
     }
 
@@ -193,8 +199,9 @@ impl Db {
         bm25_weight: f64,
         oversample: usize,
     ) -> Result<Vec<(String, String, f64)>> {
-        let vector_results = self.search(coll, emb, k * 2, oversample)?;
-        let bm25_results = self.bm25_search(coll, query_text, k * 2)?;
+        let fetch_k = k.saturating_mul(2);
+        let vector_results = self.search(coll, emb, fetch_k, oversample)?;
+        let bm25_results = self.bm25_search(coll, query_text, fetch_k)?;
 
         // Both raw streams are "extremes toward min = best":
         //   - sqlite-vec: smaller distance = closer
@@ -289,7 +296,15 @@ fn to_similarity(scores: &[(String, f64)]) -> Vec<(String, f64)> {
 /// quoted tokens behave as an implicit AND — which is what a search
 /// box should do.
 fn sanitise_fts_query(q: &str) -> String {
-    q.split_whitespace()
+    // Control characters (including NUL) inside a quoted FTS5 phrase make
+    // the tokenizer/parser fail with "unterminated string". Treat them as
+    // token separators rather than letting them reach FTS5.
+    let cleaned: String = q
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .split_whitespace()
         .filter(|t| !t.is_empty())
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect::<Vec<_>>()
@@ -323,6 +338,12 @@ mod tests {
     #[test]
     fn sanitise_whitespace_only_is_empty() {
         assert_eq!(sanitise_fts_query("   "), "");
+    }
+
+    #[test]
+    fn sanitise_strips_control_chars_and_nul() {
+        assert_eq!(sanitise_fts_query("a\0b"), "\"a\" \"b\"");
+        assert_eq!(sanitise_fts_query("\0\x01"), "");
     }
 }
 

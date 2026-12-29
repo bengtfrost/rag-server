@@ -1,16 +1,29 @@
+use crate::cache::QUERY_CACHE;
 use crate::db::{CollectionInfo, Db};
 use std::sync::Arc;
 use std::sync::Mutex;
+
+fn cache_stats_line() -> String {
+    let (hits, misses, evictions) = QUERY_CACHE.stats();
+    format!(
+        "Query cache: {hits} hits, {misses} misses, {evictions} evictions, {} entries.",
+        QUERY_CACHE.len()
+    )
+}
 
 pub fn list_collections(db: &Arc<Mutex<Db>>) -> anyhow::Result<String> {
     let db_guard = crate::db::lock_db(db)?;
     let collections = db_guard.list_collections()?;
     if collections.is_empty() {
-        return Ok("No collections yet.".to_string());
+        return Ok(format!("No collections yet.\n{}", cache_stats_line()));
     }
 
     let lines: Vec<String> = collections.iter().map(format_collection).collect();
-    Ok(format!("Database collections:\n{}", lines.join("\n")))
+    Ok(format!(
+        "Database collections:\n{}\n{}",
+        lines.join("\n"),
+        cache_stats_line()
+    ))
 }
 
 fn format_collection(c: &CollectionInfo) -> String {

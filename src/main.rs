@@ -38,7 +38,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{Instrument, debug, info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::config::Config;
@@ -143,10 +143,19 @@ async fn wait_for_shutdown_signal() -> ShutdownReason {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => ShutdownReason::Interrupt,
-            _ = sigterm.recv() => ShutdownReason::Terminate,
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => ShutdownReason::Interrupt,
+                _ = sigterm.recv() => ShutdownReason::Terminate,
+            },
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "Failed to install SIGTERM handler; falling back to SIGINT only"
+                );
+                let _ = tokio::signal::ctrl_c().await;
+                ShutdownReason::Interrupt
+            }
         }
     }
     #[cfg(not(unix))]
@@ -154,6 +163,30 @@ async fn wait_for_shutdown_signal() -> ShutdownReason {
         let _ = tokio::signal::ctrl_c().await;
         ShutdownReason::Interrupt
     }
+}
+
+/// Read one `\n`-terminated line from stdin as raw bytes. Returns `None`
+/// at EOF. Reading bytes (rather than `.lines()` which decodes UTF-8 and
+/// errors) lets the caller answer a malformed line with a JSON-RPC parse
+/// error instead of exiting the server.
+async fn read_stdin_line(
+    stdin: &mut BufReader<tokio::io::Stdin>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    let n = stdin.read_until(b'\n', &mut buf).await?;
+    if n == 0 { Ok(None) } else { Ok(Some(buf)) }
+}
+
+/// Truncate an error message to 512 characters (UTF-8 safe) so a giant
+/// SQL error echoed from SQLite cannot bloat JSON-RPC responses/logs.
+fn truncate_error_message(s: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    if s.chars().count() <= MAX_CHARS {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(MAX_CHARS).collect();
+    out.push_str("… [truncated]");
+    out
 }
 
 async fn run_server() -> anyhow::Result<()> {
@@ -197,7 +230,7 @@ async fn run_server() -> anyhow::Result<()> {
         }
     });
 
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin = BufReader::new(tokio::io::stdin());
 
     // Broadcast channel: one signal task fans out to every select that
     // needs to preempt (outer loop + inner tools/call).
@@ -220,10 +253,37 @@ async fn run_server() -> anyhow::Result<()> {
                 }
                 break;
             }
-            line = stdin_lines.next_line() => match line? {
-                Some(t) if !t.trim().is_empty() => t,
-                Some(_) => continue,
-                None => break,
+            line = read_stdin_line(&mut stdin) => match line {
+                Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                    Ok(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        trimmed.to_string()
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            "Invalid UTF-8 request line — returning parse error"
+                        );
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {
+                                "code": -32700,
+                                "message": "Parse error: request line is not valid UTF-8"
+                            }
+                        });
+                        let _ = resp_tx.send(resp.to_string()).await;
+                        continue;
+                    }
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(error = %e, "Failed reading stdin");
+                    break;
+                }
             },
         };
 
@@ -291,13 +351,16 @@ async fn run_server() -> anyhow::Result<()> {
                 let db = Arc::clone(&db);
                 let client = Arc::clone(&client);
 
+                let started = std::time::Instant::now();
                 info!(tool = %tool_name, "Executing tool call");
                 let tool_name_log = tool_name.clone();
+                let span = tracing::info_span!("tool_call", tool = %tool_name);
+                let tool_name_task = tool_name.clone();
 
-                let handle =
-                    tokio::spawn(
-                        async move { call_tool(&tool_name, args, &cfg, &db, &client).await },
-                    );
+                let handle = tokio::spawn(
+                    async move { call_tool(&tool_name_task, args, &cfg, &db, &client).await }
+                        .instrument(span),
+                );
 
                 // Inner select: a signal during a long tool call must not
                 // wait for the tool to finish. `break` exits the outer loop;
@@ -312,33 +375,53 @@ async fn run_server() -> anyhow::Result<()> {
                     result = handle => result,
                 };
 
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let resp = match handle_result {
-                    Ok(Ok(result_text)) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{"type": "text", "text": result_text}]
-                        }
-                    }),
+                    Ok(Ok(result_text)) => {
+                        info!(
+                            tool = %tool_name_log,
+                            elapsed_ms,
+                            "Tool call completed"
+                        );
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{"type": "text", "text": result_text}]
+                            }
+                        })
+                    }
                     Ok(Err(e)) => {
-                        warn!(error = %e, "Tool call returned an error");
+                        let msg = truncate_error_message(&e.to_string());
+                        warn!(
+                            tool = %tool_name_log,
+                            elapsed_ms,
+                            error = %msg,
+                            "Tool call returned an error"
+                        );
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "error": {
                                 "code": -32000,
-                                "message": e.to_string()
+                                "message": msg
                             }
                         })
                     }
                     Err(join_err) => {
-                        warn!(error = %join_err, "Tool call task failed (panic or cancellation)");
+                        let msg = truncate_error_message(&format!("Internal error: {join_err}"));
+                        warn!(
+                            tool = %tool_name_log,
+                            elapsed_ms,
+                            error = %join_err,
+                            "Tool call task failed (panic or cancellation)"
+                        );
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "error": {
                                 "code": -32603,
-                                "message": format!("Internal error: {}", join_err)
+                                "message": msg
                             }
                         })
                     }
@@ -432,7 +515,7 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
 
     match command {
         Commands::CreateCollection(args) => {
-            let result = create_collection::create_collection(&db, args)?;
+            let result = create_collection::create_collection(&db, args).await?;
             println!("{result}");
         }
         Commands::IngestFile(args) => {
@@ -456,15 +539,15 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
             println!("{result}");
         }
         Commands::DeleteDocuments(args) => {
-            let result = delete_documents::delete_documents(&db, args)?;
+            let result = delete_documents::delete_documents(&db, args).await?;
             println!("{result}");
         }
         Commands::DeleteCollection(args) => {
-            let result = delete_collection::delete_collection(&db, args)?;
+            let result = delete_collection::delete_collection(&db, args).await?;
             println!("{result}");
         }
         Commands::EnableRescore(args) => {
-            let result = enable_rescore::enable_rescore(&db, args)?;
+            let result = enable_rescore::enable_rescore(&db, args).await?;
             println!("{result}");
         }
         Commands::ClearCache => {
@@ -479,11 +562,11 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
         // unreachable but must exist to keep the match exhaustive.
         Commands::Config => unreachable!("Commands::Config handled by early return"),
         Commands::RollbackDocument(args) => {
-            let result = rollback_document::rollback_document(&db, args)?;
+            let result = rollback_document::rollback_document(&db, args).await?;
             println!("{result}");
         }
         Commands::PruneGenerations(args) => {
-            let result = prune_generations::prune_generations(&db, args)?;
+            let result = prune_generations::prune_generations(&db, args).await?;
             println!("{result}");
         }
     }

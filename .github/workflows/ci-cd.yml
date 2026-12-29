@@ -90,7 +90,7 @@ jobs:
           cargo clippy --all-targets --locked -- \
             -W clippy::pedantic -D warnings
       - name: cargo test
-        run: cargo test --locked --all-targets 
+        run: cargo test --locked --all-targets
 
   build:
     needs: lint

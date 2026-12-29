@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.0
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.1
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -415,6 +415,8 @@ Index a single file into a collection.
 
 > **doc_id note (v3.0.0):** `ingest_file` uses an explicit `--document-id` verbatim if supplied; otherwise `doc_id` is derived from `--file-path` via `std::path::absolute(...).to_lowercase()` (absolute, case-folded). `ingest_directory` (v3.0.0+) uses paths **relative to `--directory-path`**, case-preserved. If you ingest the same file through both tools, use consistent paths — otherwise you will get duplicate docs for the same file. To migrate a v2.9.x collection, `delete-collection` + re-ingest.
 
+> **Encoding (v3.1.1):** `--encoding` / the MCP `encoding` field now actually decodes the file. Supported: `utf-8` (default), `latin1` / `iso-8859-1`, `utf-16` (BOM sniffed), `utf-16le`, and `utf-16be`; a leading BOM is stripped. PDFs continue to be extracted as text regardless of `encoding`.
+
 ### 📚 Ingesting directories — `ingest-directory`
 
 Recursively walk a directory and ingest every matching file (parallel workers controlled by `RAG_MAX_CONCURRENT_FILES`).
@@ -601,7 +603,7 @@ You set `RAG_CHUNK_OVERLAP` >= `RAG_CHUNK_SIZE`. Lower `RAG_CHUNK_OVERLAP`.
 
 ### `<VAR> must be > 0`
 
-Hard fail by design. `RAG_CHUNK_SIZE`, `RAG_BATCH_SIZE`, `RAG_TIMEOUT_SECS`, `RAG_EXPAND_TIMEOUT_SECS`, `RAG_MAX_CONCURRENT_REQUESTS`, `RAG_RERANK_MIN_CANDIDATES`, and `RAG_RESCORE_OVERSAMPLE` all bail at startup with a clear message if set to 0.
+Hard fail by design. `RAG_CHUNK_SIZE`, `RAG_BATCH_SIZE`, `RAG_TIMEOUT_SECS`, `RAG_EXPAND_TIMEOUT_SECS`, `RAG_MAX_CONCURRENT_REQUESTS`, `RAG_RERANK_MIN_CANDIDATES`, and `RAG_RESCORE_OVERSAMPLE` bail at startup with a clear message if set to 0. `RAG_RERANK_K` must be between 1 and 10000 (0 silently returned no results; huge values overflowed the SQLite KNN limit).
 
 ### Duplicate results for one document after upgrading to v3.0.0
 
@@ -654,7 +656,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.1.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.1.1`).                    |
 
 ### How to use the container
 
@@ -663,7 +665,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.1.0
+docker pull ghcr.io/bengtfrost/rag-server:v3.1.1
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -675,6 +677,83 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.1.1 — 2026-12-29
+
+Bug-fix and hardening release following a second-pass audit of v3.1.0.
+**No breaking changes** — CLI flags, MCP tool schemas, and database
+layouts are unchanged. Existing databases are migrated automatically on
+first open. **68 tests pass** (up from 50), and
+`cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings`
+is clean.
+
+#### Correctness
+
+- **FTS5 external-content triggers fixed.** `docs_ad` / `docs_au` now
+  issue the FTS5 `'delete'` command with the old column values instead
+  of `DELETE FROM docs_fts WHERE rowid = old.rowid`, which corrupted the
+  FTS index. Deleting a document could previously make later BM25/hybrid
+  queries fail with `fts5: missing row from content table` /
+  `database disk image is malformed`.
+- **Automatic FTS migration + rebuild.** On open, legacy triggers are
+  detected in `sqlite_master`, replaced, and `docs_fts` rebuilt from
+  `docs`. The shipped `vectors.db` is healed on first start with no
+  manual migration.
+- **Composite chunk-ID collisions fixed.** `%` and `:` are
+  percent-escaped in collection / parent components of `{collection}:{parent}_g{gen}_ch{i}`,
+  so IDs containing colons cannot collide.
+- **Unknown collections now error** instead of silently reporting
+  “Found nothing relevant.” / “Pruned 0” for query, delete, rollback,
+  rescore, and prune paths.
+- **Empty/whitespace queries rejected** before any expander/embedder
+  HTTP calls.
+- **FTS query sanitisation strips control characters/NUL**, avoiding
+  FTS5 “unterminated string” errors.
+
+#### Robustness
+
+- **Malformed UTF-8 stdin no longer kills the server.** A byte-oriented
+  `read_until` loop returns JSON-RPC `-32700` for an invalid UTF-8 line
+  and continues serving.
+- **SIGTERM handler installation no longer panics**; failure falls back
+  cleanly to SIGINT.
+- **Rerank response validation** rejects out-of-range or duplicate
+  indices, missing fields, and non-finite scores instead of silently
+  dropping/duplicating candidates.
+- **`--encoding` now decodes files** (`utf-8`, `latin1`/`iso-8859-1`,
+  `utf-16`, `utf-16le`, `utf-16be`) rather than being ignored.
+- **Large `IN (...)` lists are chunked** (500 bind params) in
+  existence checks, chunk-text fetch, vector deletes, and pruning.
+- **Large batch ingests are bounded**: `add_documents` processes docs
+  in batches of 16; `ingest_directory` processes files in bounded
+  batches (`max_concurrent_files × 4`, clamped 8–64).
+- **Config validation:** `RAG_RERANK_K` must be 1..=10000; `describe()`
+  now prints the real `rerank_min_candidates` value instead of
+  `max_concurrent_requests`. `saturating_mul` used for doubled candidate
+  counts.
+- **Tool error messages truncated to 512 chars** so giant SQLite errors
+  cannot bloat JSON-RPC responses or logs.
+
+#### MCP / tools
+
+- **Serde defaults added** for optional MCP arguments (`query.hybrid`,
+  `vector_weight`, `bm25_weight`, `no_cache`, `prune_generations.keep_last`),
+  so schema-minimal argument objects work.
+- **Slow DB tool operations moved to the blocking pool** via `run_db`.
+- **Observability:** per-tool timing + `tool_call` span, `tool` and
+  `elapsed_ms` on completion/error logs, collection/query fields on
+  cache hit/miss logs, completion logs for ingest operations, and query
+  cache stats in `list_collections`.
+- **`delete-documents` with an empty `ids` list** is documented in CLI
+  help as clearing the collection and reports total document count.
+- **`delete_documents` uses batched existence checks** instead of one
+  query per ID.
+
+#### Docs & CI
+
+- README updated for v3.1.1, encoding support, config bounds, and
+  changelog.
+- Whitespace cleanup in the CI workflow test step.
 
 ### v3.1.0 — 2026-12-25
 

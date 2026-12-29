@@ -3,13 +3,14 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::chunker::chunk_text_exact;
 use crate::config::Config;
 use crate::db::Db;
 use crate::embedder::get_embeddings;
 use crate::extractor::extract_text_from_file;
+use crate::tools::{format_duration, prepare_collection};
 
 #[derive(Debug, Deserialize, Args)]
 pub struct IngestFileArgs {
@@ -61,19 +62,21 @@ pub async fn ingest_file(
         doc_id
     );
 
-    {
-        let db_guard = crate::db::lock_db(db)?;
-        db_guard.insert_collection(&args.collection)?;
-        db_guard.check_ingest_chunk_size(&args.collection, cfg.chunk_size)?;
-        if db_guard.doc_exists(&args.collection, &doc_id)? && !args.force {
-            return Ok(format!(
-                "Warning: '{}' is already indexed in '{}'. No changes made.",
-                doc_id, args.collection
-            ));
-        }
-    }
-
     let t0 = Instant::now();
+
+    prepare_collection(db, args.collection.clone(), cfg.chunk_size).await?;
+
+    let existing = {
+        let collection = args.collection.clone();
+        let doc_id_c = doc_id.clone();
+        crate::db::run_db(db, move |locked| locked.doc_exists(&collection, &doc_id_c)).await?
+    };
+    if existing && !args.force {
+        return Ok(format!(
+            "Warning: '{}' is already indexed in '{}'. No changes made.",
+            doc_id, args.collection
+        ));
+    }
 
     let chunks = chunk_text_exact(
         &text,
@@ -98,6 +101,14 @@ pub async fn ingest_file(
     let elapsed = t0.elapsed();
     let action = if args.force { "Re-indexed" } else { "Indexed" };
 
+    info!(
+        collection = %args.collection,
+        doc_id = %doc_id,
+        chunks = chunks.len(),
+        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        "ingest_file complete"
+    );
+
     Ok(format!(
         "✓ Done! {} {} chunks from '{}' (doc_id='{}') in '{}' in {}.",
         action,
@@ -110,13 +121,4 @@ pub async fn ingest_file(
         args.collection,
         format_duration(elapsed)
     ))
-}
-
-fn format_duration(d: std::time::Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
 }

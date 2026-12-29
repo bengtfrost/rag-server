@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 mod collection;
 mod rescore;
@@ -8,6 +8,12 @@ mod versioning;
 
 #[cfg(test)]
 mod tests;
+
+/// Maximum number of bind variables per statement when building `IN (...)`
+/// lists. Stays safely below SQLite's default `SQLITE_MAX_VARIABLE_NUMBER`
+/// (32,766) while keeping each statement small enough that its error text
+/// cannot balloon.
+pub(crate) const SQL_PARAM_CHUNK: usize = 500;
 
 /// Lock the `Db` mutex, converting poison (a prior panic while holding
 /// the lock) into an error rather than panicking the caller's thread.
@@ -200,20 +206,7 @@ impl Db {
             END",
             [],
         )?;
-        conn.execute(
-            "CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
-                DELETE FROM docs_fts WHERE rowid = old.rowid;
-            END",
-            [],
-        )?;
-        conn.execute(
-            "CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
-                DELETE FROM docs_fts WHERE rowid = old.rowid;
-                INSERT INTO docs_fts(rowid, id, collection, text)
-                VALUES (new.rowid, new.id, new.collection, new.text);
-            END",
-            [],
-        )?;
+        ensure_fts_triggers(&conn)?;
 
         Ok(Self { conn })
     }
@@ -227,6 +220,55 @@ impl Db {
     pub(crate) fn test_conn(&self) -> &Connection {
         &self.conn
     }
+}
+
+/// Ensure the FTS5 external-content delete/update triggers use the correct
+/// FTS5 `'delete'` command with the old column values.
+///
+/// A plain `DELETE FROM docs_fts WHERE rowid = old.rowid` on an
+/// external-content FTS5 table writes a tombstone into the index without
+/// removing the old terms, corrupting the index (and later queries fail
+/// with "fts5: missing row ... from content table" / "database disk image
+/// is malformed"). Databases created by older versions are migrated in
+/// place: the outdated triggers are dropped, recreated with the correct
+/// statement, and the FTS index is rebuilt from `docs`.
+fn ensure_fts_triggers(conn: &Connection) -> Result<()> {
+    const CREATE_AD: &str = "CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
+        INSERT INTO docs_fts(docs_fts, rowid, id, collection, text)
+        VALUES('delete', old.rowid, old.id, old.collection, old.text);
+    END";
+    const CREATE_AU: &str = "CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
+        INSERT INTO docs_fts(docs_fts, rowid, id, collection, text)
+        VALUES('delete', old.rowid, old.id, old.collection, old.text);
+        INSERT INTO docs_fts(rowid, id, collection, text)
+        VALUES (new.rowid, new.id, new.collection, new.text);
+    END";
+
+    let mut migrated = false;
+    for name in ["docs_ad", "docs_au"] {
+        let sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(sql) = sql
+            && !sql.contains("'delete'")
+        {
+            conn.execute(&format!("DROP TRIGGER IF EXISTS {name}"), [])?;
+            migrated = true;
+        }
+    }
+
+    conn.execute(CREATE_AD, [])?;
+    conn.execute(CREATE_AU, [])?;
+
+    if migrated {
+        tracing::info!("Migrated FTS5 triggers and rebuilt docs_fts index");
+        conn.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')", [])?;
+    }
+    Ok(())
 }
 
 /// True if `table` has a column named `column`. `table` and `column` are

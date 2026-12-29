@@ -3,6 +3,7 @@ use rusqlite::{Connection, params};
 
 use super::CollectionInfo;
 use super::Db;
+use super::SQL_PARAM_CHUNK;
 use crate::cache::QUERY_CACHE;
 
 impl Db {
@@ -29,6 +30,18 @@ impl Db {
         Ok(count > 0)
     }
 
+    /// Return an error if `collection` does not exist. Shared by tool
+    /// handlers so a missing collection is reported consistently instead of
+    /// silently returning an empty result.
+    pub fn require_collection(&self, name: &str) -> Result<()> {
+        if self.collection_exists(name)? {
+            Ok(())
+        } else {
+            anyhow::bail!("Collection '{name}' does not exist")
+        }
+    }
+
+    #[allow(dead_code)] // used by tests; kept alongside total_stats for API parity
     pub fn get_collection_stats(&self, name: &str) -> Result<(i64, i64)> {
         let doc_count: i64 = self.conn.query_row(
             "SELECT COUNT(DISTINCT parent_id) FROM docs
@@ -193,22 +206,24 @@ impl Db {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let ph = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT DISTINCT parent_id FROM docs WHERE collection = ? AND parent_id IN ({ph})"
-        );
-        let mut stmt = self.conn.prepare_cached(&sql)?;
-        let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
-        params_vec.push(&collection);
-        for id in ids {
-            params_vec.push(id);
-        }
-        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
-            r.get::<_, String>(0)
-        })?;
         let mut set = HashSet::new();
-        for r in rows {
-            set.insert(r?);
+        for chunk in ids.chunks(SQL_PARAM_CHUNK) {
+            let ph = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT DISTINCT parent_id FROM docs WHERE collection = ? AND parent_id IN ({ph})"
+            );
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            params_vec.push(&collection);
+            for id in chunk {
+                params_vec.push(id);
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+                r.get::<_, String>(0)
+            })?;
+            for r in rows {
+                set.insert(r?);
+            }
         }
         Ok(set)
     }
@@ -239,10 +254,22 @@ fn delete_doc_chunks(conn: &Connection, collection: &str, doc_id: &str) -> Resul
         let rows = stmt.query_map(params![collection, doc_id], |r| r.get::<_, String>(0))?;
         rows.collect::<Result<_, _>>()?
     };
-    if !old_ids.is_empty() {
-        let ph = old_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    delete_vectors_by_ids(conn, &old_ids)?;
+    conn.execute(
+        "DELETE FROM docs WHERE collection = ? AND parent_id = ?",
+        params![collection, doc_id],
+    )?;
+    Ok(())
+}
+
+/// Delete `vectors` and `vectors_coarse` rows for `ids`, chunking the
+/// `IN (...)` list so large documents cannot exceed SQLite's bind-variable
+/// limit.
+pub(super) fn delete_vectors_by_ids(conn: &Connection, ids: &[String]) -> Result<()> {
+    for chunk in ids.chunks(SQL_PARAM_CHUNK) {
+        let ph = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let param_refs: Vec<&dyn rusqlite::ToSql> =
-            old_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
         conn.execute(
             &format!("DELETE FROM vectors WHERE id IN ({ph})"),
             rusqlite::params_from_iter(param_refs.clone()),
@@ -252,9 +279,5 @@ fn delete_doc_chunks(conn: &Connection, collection: &str, doc_id: &str) -> Resul
             rusqlite::params_from_iter(param_refs),
         )?;
     }
-    conn.execute(
-        "DELETE FROM docs WHERE collection = ? AND parent_id = ?",
-        params![collection, doc_id],
-    )?;
     Ok(())
 }
