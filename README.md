@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.1
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.2
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -656,7 +656,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.1.1`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.1.2`).                    |
 
 ### How to use the container
 
@@ -665,7 +665,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.1.1
+docker pull ghcr.io/bengtfrost/rag-server:v3.1.2
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -677,6 +677,29 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.1.2 — 2026-12-29
+
+Bug-fix release for oversized chunks when ingesting code.
+
+**No breaking changes** — CLI flags, MCP tool schemas, and database
+layouts are unchanged. **70 tests pass** (up from 68).
+
+#### Correctness
+
+- **Oversized sentence splitting fixed.** Code files often contain few
+  `. Uppercase` sentence boundaries, so the chunker could emit a single
+  “sentence” far beyond `max_tokens`. For example, `src/db/tests.rs`
+  previously produced 2747-token chunks that the embedding backend
+  rejected with `HTTP 400: input is too large to process`.
+  Sentences larger than `max_tokens` are now split at tokenizer token
+  boundaries, and each slice is re-tokenized and shrunk if needed so
+  every emitted chunk is guaranteed to be at most `max_tokens` tokens.
+- **Overlap is capped** so carried-over context cannot push a chunk over
+  `max_tokens`.
+- **Regression tests** cover a real code file (`src/db/tests.rs`) at
+  `max_tokens=512` and a single long unpunctuated sentence at
+  `max_tokens=50` with overlap.
 
 ### v3.1.1 — 2026-12-29
 

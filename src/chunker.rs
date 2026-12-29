@@ -105,7 +105,116 @@ impl BgeChunker {
             sentences.iter().map(|s| self.count_tokens(s)).collect()
         };
 
-        self.chunk_text_with_counts(&sentences, &token_counts, max_tokens, overlap_tokens)
+        // Code files (and long unpunctuated prose) often produce a single
+        // "sentence" far larger than max_tokens. Split those at token
+        // boundaries so no chunk ever exceeds max_tokens — previously the
+        // oversized sentence was emitted whole, and the embedding backend
+        // rejected it (HTTP 400 "input is too large to process").
+        let mut units: Vec<String> = Vec::with_capacity(sentences.len());
+        let mut unit_counts: Vec<usize> = Vec::with_capacity(sentences.len());
+        for (sentence, count) in sentences.into_iter().zip(token_counts) {
+            if count <= max_tokens {
+                units.push(sentence);
+                unit_counts.push(count);
+            } else {
+                for (piece, piece_count) in
+                    self.split_oversized_sentence(&sentence, max_tokens, overlap_tokens)
+                {
+                    units.push(piece);
+                    unit_counts.push(piece_count);
+                }
+            }
+        }
+
+        self.chunk_text_with_counts(&units, &unit_counts, max_tokens, overlap_tokens)
+    }
+
+    /// Byte slice of `sentence` covering tokens `start..end` (end exclusive),
+    /// clamped to UTF-8 character boundaries.
+    fn token_window_slice(
+        sentence: &str,
+        offsets: &[(usize, usize)],
+        start: usize,
+        end: usize,
+    ) -> String {
+        let mut bstart = offsets.get(start).map_or(0, |o| o.0).min(sentence.len());
+        let mut bend = offsets
+            .get(end.saturating_sub(1))
+            .map_or(sentence.len(), |o| o.1)
+            .min(sentence.len());
+        while bstart < sentence.len() && !sentence.is_char_boundary(bstart) {
+            bstart += 1;
+        }
+        while bend > bstart && !sentence.is_char_boundary(bend) {
+            bend -= 1;
+        }
+        if bend > bstart {
+            sentence[bstart..bend].to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Split a sentence/unit whose token count exceeds `max_tokens` into
+    /// token-aligned windows whose **re-encoded** token count is at most
+    /// `max_tokens`, advancing by `max_tokens - overlap_tokens` so adjacent
+    /// windows overlap. Byte offsets come from the tokenizer so slices land
+    /// on token (and, after char-boundary clamping, UTF-8) boundaries.
+    ///
+    /// Re-tokenizing a slice can produce one more token than the original
+    /// window (e.g. a merge broken at the boundary), so shrink the window
+    /// until the actual encoded length fits.
+    fn split_oversized_sentence(
+        &self,
+        sentence: &str,
+        max_tokens: usize,
+        overlap_tokens: usize,
+    ) -> Vec<(String, usize)> {
+        let Ok(encoding) = self.tokenizer.encode(sentence, false) else {
+            return vec![(sentence.to_string(), 0)];
+        };
+        let n = encoding.get_ids().len();
+        if n <= max_tokens || max_tokens == 0 {
+            return vec![(sentence.to_string(), n)];
+        }
+
+        let offsets = encoding.get_offsets();
+        let mut pieces = Vec::new();
+        let mut start = 0usize;
+        while start < n {
+            let mut end = (start + max_tokens).min(n);
+            let mut piece;
+            let mut count;
+            loop {
+                piece = Self::token_window_slice(sentence, offsets, start, end);
+                count = self.count_tokens(&piece);
+                if count <= max_tokens || end <= start + 1 {
+                    break;
+                }
+                // Re-encoding added tokens across the slice boundary; trim
+                // the token window by at least the excess and retry.
+                let excess = count - max_tokens;
+                let next_end = end.saturating_sub(excess).max(start + 1);
+                if next_end >= end {
+                    break;
+                }
+                end = next_end;
+            }
+
+            if !piece.is_empty() {
+                pieces.push((piece, count));
+            }
+            if end >= n {
+                break;
+            }
+            start = end.saturating_sub(overlap_tokens).max(start + 1);
+        }
+
+        if pieces.is_empty() {
+            vec![(sentence.to_string(), n)]
+        } else {
+            pieces
+        }
     }
 
     // Kept as a method for API symmetry; the state is threaded via the
@@ -128,10 +237,14 @@ impl BgeChunker {
             if current_tokens + tokens > max_tokens && !current.is_empty() {
                 chunks.push(join_sentences(&current));
 
+                // Never let carried overlap push the new chunk over
+                // max_tokens (e.g. when the incoming sentence is itself
+                // close to max_tokens).
+                let overlap_budget = overlap_tokens.min(max_tokens.saturating_sub(tokens));
                 let mut overlap: Vec<(String, usize)> = Vec::new();
                 let mut overlap_count = 0usize;
                 for (s, sn) in current.iter().rev() {
-                    if overlap_count + sn <= overlap_tokens {
+                    if overlap_count + sn <= overlap_budget {
                         overlap.insert(0, (s.clone(), *sn));
                         overlap_count += sn;
                     } else {
@@ -196,6 +309,49 @@ mod tests {
     fn split_sentences_empty() {
         let got = split_sentences_impl("");
         assert_eq!(got.len(), 0, "empty input should yield no sentences");
+    }
+
+    #[test]
+    fn chunk_text_oversized_code_sentence_respects_max_tokens() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/tokenizer.json");
+        if !std::path::Path::new(path).is_file() {
+            return;
+        }
+        // Regression: src/db/tests.rs has almost no ". Uppercase" sentence
+        // boundaries, so it used to become one 2700+ token "sentence" and
+        // the embedding server rejected it with HTTP 400.
+        let text = include_str!("db/tests.rs");
+        let chunks = super::chunk_text_exact(text, 512, 75, path).unwrap();
+        assert!(chunks.len() > 1, "expected multiple chunks");
+        let chunker = super::BgeChunker::new(path).unwrap();
+        for chunk in &chunks {
+            let tokens = chunker.count_tokens(chunk);
+            assert!(
+                tokens <= 512,
+                "chunk has {tokens} tokens, exceeding max_tokens=512"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_text_single_long_sentence_is_split_with_overlap() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/tokenizer.json");
+        if !std::path::Path::new(path).is_file() {
+            return;
+        }
+        // No sentence-ending punctuation at all: one long unit.
+        let text = "alpha beta gamma delta epsilon zeta eta theta ".repeat(200);
+        let chunks = super::chunk_text_exact(&text, 50, 10, path).unwrap();
+        assert!(chunks.len() > 1);
+        let chunker = super::BgeChunker::new(path).unwrap();
+        for chunk in &chunks {
+            assert_ne!(chunk.as_str(), "");
+            let tokens = chunker.count_tokens(chunk);
+            assert!(
+                tokens <= 50,
+                "chunk has {tokens} tokens, exceeding max_tokens=50"
+            );
+        }
     }
 
     #[test]
