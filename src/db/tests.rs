@@ -574,7 +574,11 @@ fn search_finds_active_chunks_when_k_is_smaller_than_inactive_count() {
 
     let query = basis_embedding(0, 1.0);
     let results = db.search("c", query.clone(), 2, 8).unwrap();
-    assert_eq!(results.len(), 2, "expected two active chunks, got {results:?}");
+    assert_eq!(
+        results.len(),
+        2,
+        "expected two active chunks, got {results:?}"
+    );
     assert!(
         results.iter().any(|(_, text, _)| text == "fresh chunk"),
         "closest active chunk missing: {results:?}"
@@ -589,7 +593,11 @@ fn search_finds_active_chunks_when_k_is_smaller_than_inactive_count() {
     // Same invariant for the rescore path with a 1-row coarse shortlist.
     db.enable_rescore("c").unwrap();
     let results = db.search("c", query, 1, 1).unwrap();
-    assert_eq!(results.len(), 1, "expected one active chunk, got {results:?}");
+    assert_eq!(
+        results.len(),
+        1,
+        "expected one active chunk, got {results:?}"
+    );
     assert_eq!(results[0].1, "fresh chunk");
 }
 
@@ -604,7 +612,10 @@ fn clear_collection_removes_docs_vectors_coarse_and_fts_but_keeps_collection() {
 
     db.clear_collection("c").unwrap();
 
-    assert!(db.collection_exists("c").unwrap(), "collection row must remain");
+    assert!(
+        db.collection_exists("c").unwrap(),
+        "collection row must remain"
+    );
     for table in ["docs", "vectors", "vectors_coarse"] {
         let count: i64 = db
             .test_conn()

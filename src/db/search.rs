@@ -422,10 +422,7 @@ mod tests {
     fn sanitise_caps_token_count() {
         let query = "x ".repeat(300);
         let out = sanitise_fts_query(&query);
-        assert_eq!(
-            out.split_whitespace().count(),
-            super::MAX_FTS_QUERY_TOKENS
-        );
+        assert_eq!(out.split_whitespace().count(), super::MAX_FTS_QUERY_TOKENS);
     }
 
     #[test]
