@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.2
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.3
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -656,7 +656,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.1.2`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.1.3`).                    |
 
 ### How to use the container
 
@@ -665,7 +665,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.1.2
+docker pull ghcr.io/bengtfrost/rag-server:v3.1.3
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -677,6 +677,45 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.1.3 — 2026-12-30
+
+Bug-fix and hardening release following a fourth-pass audit of v3.1.2.
+**No breaking changes** — CLI flags, MCP tool schemas, and database
+layouts are unchanged. **80 tests pass** (up from 70), and
+`cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings`
+is clean.
+
+#### Correctness
+
+- **Vector search no longer starved by inactive generations.** sqlite-vec
+  applies `k = ?` during the `vec0` scan, before the `docs.active = 1`
+  join, so inactive-generation chunks matching the query could consume
+  the whole limit and yield “Found nothing relevant.” even when active
+  matches existed. Brute-force and rescore search now widen the KNN
+  fetch iteratively (bounded by the collection's row count) until `k`
+  active rows are found or the collection is exhausted; healthy
+  collections still fetch only `k`.
+- **Stdin request lines bounded to 1 MiB.** Oversized lines are drained
+  up to their newline and answered with a JSON-RPC `-32700` parse error
+  instead of buffering unbounded memory; the next request is still read.
+- **FTS queries capped** at 256 tokens and 128 characters per token to
+  keep pathological MATCH expressions from stalling FTS5.
+
+#### Observability
+
+- `tool_call` spans and tool completion/error/shutdown logs now record
+  the target `collection` when present in the request arguments.
+
+#### Internal
+
+- `list_collections` now runs via the blocking `run_db` wrapper; the
+  remaining synchronous `lock_db` helper was removed.
+- **Tests:** FTS5 `integrity-check` is asserted after delete, replace,
+  prune, rollback, and legacy-trigger migration paths; added coverage
+  for `clear_collection`, bounded stdin reading (exact limit and
+  oversized-line draining), FTS query caps, empty/whitespace query
+  rejection, and `top_k: usize::MAX` deserialization.
 
 ### v3.1.2 — 2026-12-29
 
