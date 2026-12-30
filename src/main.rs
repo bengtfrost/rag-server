@@ -165,16 +165,67 @@ async fn wait_for_shutdown_signal() -> ShutdownReason {
     }
 }
 
-/// Read one `\n`-terminated line from stdin as raw bytes. Returns `None`
-/// at EOF. Reading bytes (rather than `.lines()` which decodes UTF-8 and
-/// errors) lets the caller answer a malformed line with a JSON-RPC parse
-/// error instead of exiting the server.
-async fn read_stdin_line(
-    stdin: &mut BufReader<tokio::io::Stdin>,
-) -> std::io::Result<Option<Vec<u8>>> {
+/// Maximum size of one JSON-RPC request line (1 MiB). Lines are buffered
+/// whole before parsing; without a bound a client could stream an
+/// unbounded line and exhaust server memory.
+const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+enum StdinLine {
+    Line(Vec<u8>),
+    TooLong,
+    Eof,
+}
+
+/// Read one `\n`-terminated line from stdin as raw bytes, bounded to
+/// `MAX_REQUEST_LINE_BYTES`. Returns `StdinLine::Eof` at EOF. Reading
+/// bytes (rather than `.lines()` which decodes UTF-8 and errors) lets the
+/// caller answer a malformed or oversized line with a JSON-RPC parse
+/// error instead of exiting the server. An oversized line is consumed and
+/// discarded up to its newline so the next request is read cleanly.
+async fn read_stdin_line<R: tokio::io::AsyncBufRead + Unpin>(
+    stdin: &mut R,
+) -> std::io::Result<StdinLine> {
     let mut buf = Vec::new();
-    let n = stdin.read_until(b'\n', &mut buf).await?;
-    if n == 0 { Ok(None) } else { Ok(Some(buf)) }
+    loop {
+        let chunk = stdin.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(if buf.is_empty() {
+                StdinLine::Eof
+            } else {
+                StdinLine::Line(buf)
+            });
+        }
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(chunk.len(), |pos| pos + 1);
+        if buf.len() + take > MAX_REQUEST_LINE_BYTES {
+            stdin.consume(take);
+            if newline.is_some() {
+                // The current chunk already contained the terminating
+                // newline; it has been consumed above, so the stream is
+                // positioned at the start of the next request.
+                return Ok(StdinLine::TooLong);
+            }
+            loop {
+                let rest = stdin.fill_buf().await?;
+                if rest.is_empty() {
+                    return Ok(StdinLine::TooLong);
+                }
+                if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                    stdin.consume(pos + 1);
+                    return Ok(StdinLine::TooLong);
+                }
+                let n = rest.len();
+                stdin.consume(n);
+            }
+        }
+        let done = newline.is_some();
+        buf.extend_from_slice(&chunk[..take]);
+        stdin.consume(take);
+        if done {
+            return Ok(StdinLine::Line(buf));
+        }
+    }
 }
 
 /// Truncate an error message to 512 characters (UTF-8 safe) so a giant
@@ -254,7 +305,7 @@ async fn run_server() -> anyhow::Result<()> {
                 break;
             }
             line = read_stdin_line(&mut stdin) => match line {
-                Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(StdinLine::Line(bytes)) => match std::str::from_utf8(&bytes) {
                     Ok(s) => {
                         let trimmed = s.trim();
                         if trimmed.is_empty() {
@@ -279,7 +330,25 @@ async fn run_server() -> anyhow::Result<()> {
                         continue;
                     }
                 },
-                Ok(None) => break,
+                Ok(StdinLine::TooLong) => {
+                    warn!(
+                        max_bytes = MAX_REQUEST_LINE_BYTES,
+                        "JSON-RPC request line exceeds size limit — returning parse error"
+                    );
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32700,
+                            "message": format!(
+                                "Parse error: request line exceeds {MAX_REQUEST_LINE_BYTES} bytes"
+                            )
+                        }
+                    });
+                    let _ = resp_tx.send(resp.to_string()).await;
+                    continue;
+                }
+                Ok(StdinLine::Eof) => break,
                 Err(e) => {
                     warn!(error = %e, "Failed reading stdin");
                     break;
@@ -595,4 +664,74 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_REQUEST_LINE_BYTES, StdinLine, read_stdin_line};
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn reads_newline_terminated_lines_then_eof() {
+        let input = b"a\nb\n";
+        let mut reader = BufReader::new(&input[..]);
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::Line(ref b) if b == b"a\n"
+        ));
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::Line(ref b) if b == b"b\n"
+        ));
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::Eof
+        ));
+    }
+
+    #[tokio::test]
+    async fn returns_unterminated_final_line_then_eof() {
+        let input = b"abc";
+        let mut reader = BufReader::new(&input[..]);
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::Line(ref b) if b == b"abc"
+        ));
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::Eof
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepts_line_at_exact_limit_across_small_buffers() {
+        let mut input = vec![b'a'; MAX_REQUEST_LINE_BYTES - 1];
+        input.push(b'\n');
+        let mut reader = BufReader::with_capacity(64, &input[..]);
+        let line = read_stdin_line(&mut reader).await.unwrap();
+        match line {
+            StdinLine::Line(bytes) => assert_eq!(bytes.len(), MAX_REQUEST_LINE_BYTES),
+            other => panic!("expected Line, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_line_is_drained_and_next_line_is_read() {
+        let mut input = vec![b'a'; MAX_REQUEST_LINE_BYTES + 1];
+        input.push(b'\n');
+        input.extend_from_slice(b"ok\n");
+        let mut reader = BufReader::with_capacity(64, &input[..]);
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::TooLong
+        ));
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::Line(ref b) if b == b"ok\n"
+        ));
+        assert!(matches!(
+            read_stdin_line(&mut reader).await.unwrap(),
+            StdinLine::Eof
+        ));
+    }
 }

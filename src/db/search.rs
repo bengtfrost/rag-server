@@ -355,6 +355,14 @@ fn to_similarity(scores: &[(String, f64)]) -> Vec<(String, f64)> {
 /// literal phrase; FTS5 then treats each token as text, and adjacent
 /// quoted tokens behave as an implicit AND — which is what a search
 /// box should do.
+/// Maximum number of whitespace-delimited tokens honoured in one FTS
+/// query. Each token becomes one quoted phrase in the MATCH expression;
+/// bounding the count and token length keeps a pathological query (tens
+/// of thousands of tokens or a megabyte-long "word") from producing an
+/// enormous MATCH expression that stalls SQLite's FTS5 parser.
+const MAX_FTS_QUERY_TOKENS: usize = 256;
+const MAX_FTS_TOKEN_CHARS: usize = 128;
+
 fn sanitise_fts_query(q: &str) -> String {
     // Control characters (including NUL) inside a quoted FTS5 phrase make
     // the tokenizer/parser fail with "unterminated string". Treat them as
@@ -366,7 +374,11 @@ fn sanitise_fts_query(q: &str) -> String {
     cleaned
         .split_whitespace()
         .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .take(MAX_FTS_QUERY_TOKENS)
+        .map(|t| {
+            let token: String = t.chars().take(MAX_FTS_TOKEN_CHARS).collect();
+            format!("\"{}\"", token.replace('"', "\"\""))
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -404,6 +416,24 @@ mod tests {
     fn sanitise_strips_control_chars_and_nul() {
         assert_eq!(sanitise_fts_query("a\0b"), "\"a\" \"b\"");
         assert_eq!(sanitise_fts_query("\0\x01"), "");
+    }
+
+    #[test]
+    fn sanitise_caps_token_count() {
+        let query = "x ".repeat(300);
+        let out = sanitise_fts_query(&query);
+        assert_eq!(
+            out.split_whitespace().count(),
+            super::MAX_FTS_QUERY_TOKENS
+        );
+    }
+
+    #[test]
+    fn sanitise_caps_token_length() {
+        let query = "y".repeat(500);
+        let out = sanitise_fts_query(&query);
+        let expected = format!("\"{}\"", "y".repeat(super::MAX_FTS_TOKEN_CHARS));
+        assert_eq!(out, expected);
     }
 }
 
