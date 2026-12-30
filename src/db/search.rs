@@ -77,29 +77,61 @@ impl Db {
 
     /// Pre-2.6 path — same SQL as v2.5.1. Used for every collection that
     /// has not opted into rescore, so upgrade is a no-op for them.
+    ///
+    /// vec0 applies its `k` limit during the scan, while the
+    /// `d.active = 1` join predicate is applied afterwards. Inactive
+    /// generations (kept in `vectors` for rollback) therefore compete for
+    /// the `k` slots and can crowd out active rows. Start at `k` and widen
+    /// only when fewer than `k` active rows come back, so queries that
+    /// don't hit stale generations pay no extra scan.
     fn search_brute_force(
         &self,
         coll: &str,
         emb_json: &str,
         k: usize,
     ) -> Result<Vec<(String, String, f32)>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT v.id, d.text, v.distance
+        const SQL: &str = "SELECT v.id, d.text, v.distance
              FROM vectors v
              JOIN docs d ON v.id = d.id
              WHERE v.collection = ?1
                AND d.active = 1
                AND v.embedding MATCH ?2
-               AND k = ?3",
-        )?;
-        let rows = stmt.query_map(params![coll, emb_json, k as i64], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        let mut res = Vec::new();
-        for r in rows {
-            res.push(r?);
+               AND k = ?3
+             LIMIT ?4";
+        if k == 0 {
+            return Ok(Vec::new());
         }
-        Ok(res)
+        let mut fetch = k;
+        let mut total_count: Option<usize> = None;
+        loop {
+            let mut stmt = self.conn.prepare_cached(SQL)?;
+            let rows = stmt.query_map(params![coll, emb_json, fetch as i64, k as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut res = Vec::new();
+            for r in rows {
+                res.push(r?);
+            }
+            if res.len() >= k {
+                return Ok(res);
+            }
+            let total = if let Some(t) = total_count {
+                t
+            } else {
+                let t: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM vectors WHERE collection = ?1",
+                    params![coll],
+                    |row| row.get(0),
+                )?;
+                let t = usize::try_from(t).unwrap_or(0);
+                total_count = Some(t);
+                t
+            };
+            if fetch >= total {
+                return Ok(res);
+            }
+            fetch = fetch.saturating_mul(2).min(total);
+        }
     }
 
     /// Two-stage: int8 coarse KNN produces a shortlist (`k * oversample`),
@@ -115,15 +147,7 @@ impl Db {
         k: usize,
         oversample: usize,
     ) -> Result<Vec<(String, String, f32)>> {
-        let shortlist = k.saturating_mul(oversample.max(1));
-        // vec_normalize on both sides of the coarse MATCH is load-bearing:
-        // llama.cpp returns unnormalized BGE-M3 embeddings (L2 norm ≫ 1)
-        // and 'unit' quantization clamps to [-1, 1] before scaling, so
-        // without it the shortlist is garbage. It's a no-op on already-
-        // normalized input. The exact f32 rescore below is scale-invariant
-        // (cosine), so it does not need the same treatment.
-        let mut stmt = self.conn.prepare_cached(
-            "WITH coarse AS (
+        const SQL: &str = "WITH coarse AS (
                 SELECT vc.id FROM vectors_coarse vc
                 JOIN docs cd ON vc.id = cd.id
                 WHERE vc.collection = ?1
@@ -137,16 +161,52 @@ impl Db {
              JOIN vectors v ON c.id = v.id
              JOIN docs d ON v.id = d.id
              ORDER BY distance
-             LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(params![coll, emb_json, shortlist as i64, k as i64], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
-        let mut res = Vec::new();
-        for r in rows {
-            res.push(r?);
+             LIMIT ?4";
+        if k == 0 {
+            return Ok(Vec::new());
         }
-        Ok(res)
+        let shortlist = k.saturating_mul(oversample.max(1));
+        // vec_normalize on both sides of the coarse MATCH is load-bearing:
+        // llama.cpp returns unnormalized BGE-M3 embeddings (L2 norm ≫ 1)
+        // and 'unit' quantization clamps to [-1, 1] before scaling, so
+        // without it the shortlist is garbage. It's a no-op on already-
+        // normalized input. The exact f32 rescore below is scale-invariant
+        // (cosine), so it does not need the same treatment.
+        //
+        // As in `search_brute_force`, the coarse `k` limit runs before the
+        // `cd.active = 1` join filter, so widen the scan when fewer than
+        // `k` active candidates come back.
+        let mut fetch = shortlist.max(k);
+        let mut total_count: Option<usize> = None;
+        loop {
+            let mut stmt = self.conn.prepare_cached(SQL)?;
+            let rows = stmt.query_map(params![coll, emb_json, fetch as i64, k as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut res = Vec::new();
+            for r in rows {
+                res.push(r?);
+            }
+            if res.len() >= k {
+                return Ok(res);
+            }
+            let total = if let Some(t) = total_count {
+                t
+            } else {
+                let t: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM vectors_coarse WHERE collection = ?1",
+                    params![coll],
+                    |row| row.get(0),
+                )?;
+                let t = usize::try_from(t).unwrap_or(0);
+                total_count = Some(t);
+                t
+            };
+            if fetch >= total {
+                return Ok(res);
+            }
+            fetch = fetch.saturating_mul(2).min(total);
+        }
     }
 
     /// BM25 (FTS5) search. Returns `(chunk_id, score)` ordered best-first.

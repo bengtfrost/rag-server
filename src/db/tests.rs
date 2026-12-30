@@ -510,3 +510,66 @@ fn chunked_in_lists_handle_more_than_sql_param_chunk() {
     assert_eq!(got[0].0, chunk_ids[0]);
     assert_eq!(got[1104].0, chunk_ids[1104]);
 }
+
+/// 1024-dim embedding with a single non-zero axis.
+fn basis_embedding(axis: usize, value: f32) -> Vec<f32> {
+    let mut v = vec![0.0f32; 1024];
+    v[axis] = value;
+    v
+}
+
+/// Regression: the vec0 `k` limit runs before the `d.active = 1` join, so
+/// inactive generations kept for rollback used to crowd active results out
+/// of a small-k search. With k smaller than the number of closer inactive
+/// chunks, the old query returned an empty result.
+#[test]
+fn search_finds_active_chunks_when_k_is_smaller_than_inactive_count() {
+    let mut db = test_db();
+    db.insert_collection("c").unwrap();
+
+    for doc in ["stale1", "stale2"] {
+        // Gen 1 (becomes inactive) matches the query exactly.
+        db.insert_chunks(
+            "c",
+            doc,
+            &[format!("{doc} old chunk")],
+            &[basis_embedding(0, 1.0)],
+        )
+        .unwrap();
+        // Gen 2 (active) is orthogonal to the query.
+        db.insert_chunks(
+            "c",
+            doc,
+            &[format!("{doc} new chunk")],
+            &[basis_embedding(1, 1.0)],
+        )
+        .unwrap();
+    }
+    db.insert_chunks(
+        "c",
+        "fresh",
+        &["fresh chunk".to_string()],
+        &[basis_embedding(0, 0.5)],
+    )
+    .unwrap();
+
+    let query = basis_embedding(0, 1.0);
+    let results = db.search("c", query.clone(), 2, 8).unwrap();
+    assert_eq!(results.len(), 2, "expected two active chunks, got {results:?}");
+    assert!(
+        results.iter().any(|(_, text, _)| text == "fresh chunk"),
+        "closest active chunk missing: {results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|(_, text, _)| !text.ends_with("old chunk")),
+        "inactive generation leaked into results: {results:?}"
+    );
+
+    // Same invariant for the rescore path with a 1-row coarse shortlist.
+    db.enable_rescore("c").unwrap();
+    let results = db.search("c", query, 1, 1).unwrap();
+    assert_eq!(results.len(), 1, "expected one active chunk, got {results:?}");
+    assert_eq!(results[0].1, "fresh chunk");
+}
