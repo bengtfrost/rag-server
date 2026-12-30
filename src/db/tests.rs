@@ -17,6 +17,19 @@ fn insert_fake_chunks(db: &mut Db, coll: &str, parent: &str, n: usize) {
         .expect("insert_chunks");
 }
 
+/// Assert the FTS5 external-content index is internally consistent with
+/// `docs`. FTS5 only reports corruption here (and on later searches), so
+/// mutation tests (delete, replace, rollback, prune, clear) run this check
+/// to catch trigger/index bugs at test time instead of in production.
+fn assert_fts_integrity(db: &Db) {
+    db.test_conn()
+        .execute(
+            "INSERT INTO docs_fts(docs_fts) VALUES('integrity-check')",
+            [],
+        )
+        .expect("FTS5 integrity check failed");
+}
+
 #[test]
 fn get_chunk_texts_preserves_input_order() {
     let mut db = test_db();
@@ -176,6 +189,7 @@ fn force_reingest_preserves_old_generation() {
         )
         .unwrap();
     assert_eq!(active_count, 5, "gen 2 (5 chunks) should be active");
+    assert_fts_integrity(&db);
 }
 
 #[test]
@@ -198,6 +212,7 @@ fn rollback_flips_active_generation() {
         )
         .unwrap();
     assert_eq!(active_count, 3, "gen 1 (3 chunks) should now be active");
+    assert_fts_integrity(&db);
 }
 
 #[test]
@@ -227,6 +242,7 @@ fn prune_removes_old_generations() {
         v
     };
     assert_eq!(gens, vec![2, 3], "gens 2 and 3 should remain");
+    assert_fts_integrity(&db);
 }
 
 #[test]
@@ -298,6 +314,7 @@ fn prune_keeps_active_generation_even_after_rollback() {
         vec![1, 3],
         "gen 1 (active) and gen 3 (most recent) kept"
     );
+    assert_fts_integrity(&db);
 }
 
 #[test]
@@ -397,6 +414,7 @@ fn delete_keeps_bm25_and_hybrid_working() {
     for (id, _, _) in &hybrid {
         assert!(id.starts_with("c:q_"), "unexpected id after delete: {id}");
     }
+    assert_fts_integrity(&db);
 }
 
 #[test]
@@ -436,6 +454,7 @@ fn legacy_fts_triggers_are_migrated_and_rebuilt() {
 
     let res = db.bm25_search("c", "chunk", 10).unwrap();
     assert_eq!(res.len(), 2, "rebuilt FTS index should find existing docs");
+    assert_fts_integrity(&db);
 }
 
 #[test]
@@ -572,4 +591,36 @@ fn search_finds_active_chunks_when_k_is_smaller_than_inactive_count() {
     let results = db.search("c", query, 1, 1).unwrap();
     assert_eq!(results.len(), 1, "expected one active chunk, got {results:?}");
     assert_eq!(results[0].1, "fresh chunk");
+}
+
+#[test]
+fn clear_collection_removes_docs_vectors_coarse_and_fts_but_keeps_collection() {
+    let mut db = test_db();
+    db.insert_collection("c").unwrap();
+    db.insert_collection("other").unwrap();
+    insert_fake_chunks(&mut db, "c", "p", 2);
+    insert_fake_chunks(&mut db, "other", "q", 1);
+    db.enable_rescore("c").unwrap();
+
+    db.clear_collection("c").unwrap();
+
+    assert!(db.collection_exists("c").unwrap(), "collection row must remain");
+    for table in ["docs", "vectors", "vectors_coarse"] {
+        let count: i64 = db
+            .test_conn()
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE collection = 'c'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "{table} still has rows for cleared collection");
+    }
+    assert_eq!(db.bm25_search("c", "chunk", 10).unwrap().len(), 0);
+    assert_eq!(
+        db.bm25_search("other", "chunk", 10).unwrap().len(),
+        1,
+        "unrelated collection must be untouched"
+    );
+    assert_fts_integrity(&db);
 }
