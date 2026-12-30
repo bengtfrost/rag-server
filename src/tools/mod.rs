@@ -307,6 +307,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn top_k_usize_max_deserializes_without_overflow() {
+        let q: query::QueryArgs = serde_json::from_value(json!({
+            "collection": "c",
+            "query": "hello",
+            "top_k": usize::MAX,
+        }))
+        .unwrap();
+        assert_eq!(q.top_k, usize::MAX);
+    }
+
     /// Every tool's minimal schema-valid arguments object must deserialize
     /// into its Args struct (MCP clients are only told about fields marked
     /// `required` in the schema; optional fields rely on serde defaults).

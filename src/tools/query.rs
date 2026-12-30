@@ -335,4 +335,27 @@ mod tests {
         assert!(p.ends_with("..."));
         assert_eq!(p.chars().count(), 83);
     }
+
+    #[tokio::test]
+    async fn empty_and_whitespace_queries_are_rejected() {
+        let db = Arc::new(Mutex::new(Db::new(":memory:").expect("test DB open")));
+        let cfg = Config::test_default();
+        let client = reqwest::Client::new();
+        for q in ["", "   ", "\t\n"] {
+            let args = QueryArgs {
+                collection: "c".to_string(),
+                query: q.to_string(),
+                top_k: 5,
+                rerank_url: None,
+                hybrid: false,
+                vector_weight: 0.7,
+                bm25_weight: 0.3,
+                no_cache: true,
+            };
+            let err = query_inner(&db, &cfg, &client, args)
+                .await
+                .expect_err("empty query must be rejected");
+            assert!(err.to_string().contains("must not be empty"));
+        }
+    }
 }
