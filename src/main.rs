@@ -344,6 +344,15 @@ async fn run_server() -> anyhow::Result<()> {
             }
             "tools/call" => {
                 let tool_name = req["params"]["name"].as_str().unwrap_or("").to_string();
+                // Collection-level tools use `collection`; create/delete
+                // collection use `name`. Record it on the span and on the
+                // completion/error logs so multi-collection logs stay
+                // attributable.
+                let target_collection = req["params"]["arguments"]["collection"]
+                    .as_str()
+                    .or_else(|| req["params"]["arguments"]["name"].as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let args = req["params"]["arguments"].clone();
                 let id = req["id"].clone();
 
@@ -352,9 +361,17 @@ async fn run_server() -> anyhow::Result<()> {
                 let client = Arc::clone(&client);
 
                 let started = std::time::Instant::now();
-                info!(tool = %tool_name, "Executing tool call");
+                info!(
+                    tool = %tool_name,
+                    collection = %target_collection,
+                    "Executing tool call"
+                );
                 let tool_name_log = tool_name.clone();
-                let span = tracing::info_span!("tool_call", tool = %tool_name);
+                let span = tracing::info_span!(
+                    "tool_call",
+                    tool = %tool_name,
+                    collection = %target_collection
+                );
                 let tool_name_task = tool_name.clone();
 
                 let handle = tokio::spawn(
@@ -369,7 +386,11 @@ async fn run_server() -> anyhow::Result<()> {
                 let handle_result = tokio::select! {
                     biased;
                     _ = shutdown_rx_inner.recv() => {
-                        info!(tool = %tool_name_log, "Shutdown signal during tool execution");
+                        info!(
+                            tool = %tool_name_log,
+                            collection = %target_collection,
+                            "Shutdown signal during tool execution"
+                        );
                         break;
                     }
                     result = handle => result,
@@ -380,6 +401,7 @@ async fn run_server() -> anyhow::Result<()> {
                     Ok(Ok(result_text)) => {
                         info!(
                             tool = %tool_name_log,
+                            collection = %target_collection,
                             elapsed_ms,
                             "Tool call completed"
                         );
@@ -395,6 +417,7 @@ async fn run_server() -> anyhow::Result<()> {
                         let msg = truncate_error_message(&e.to_string());
                         warn!(
                             tool = %tool_name_log,
+                            collection = %target_collection,
                             elapsed_ms,
                             error = %msg,
                             "Tool call returned an error"
@@ -412,6 +435,7 @@ async fn run_server() -> anyhow::Result<()> {
                         let msg = truncate_error_message(&format!("Internal error: {join_err}"));
                         warn!(
                             tool = %tool_name_log,
+                            collection = %target_collection,
                             elapsed_ms,
                             error = %join_err,
                             "Tool call task failed (panic or cancellation)"
