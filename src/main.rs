@@ -535,7 +535,7 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
             println!("{result}");
         }
         Commands::ListCollections => {
-            let result = list_collections::list_collections(&db)?;
+            let result = list_collections::list_collections(&db).await?;
             println!("{result}");
         }
         Commands::DeleteDocuments(args) => {

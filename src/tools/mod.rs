@@ -264,7 +264,7 @@ pub async fn call_tool(
                 .map_err(|e| anyhow::anyhow!("Invalid arguments for 'query'. Error: {e}"))?;
             query::query(db, cfg, client, args).await
         }
-        "list_collections" => list_collections::list_collections(db),
+        "list_collections" => list_collections::list_collections(db).await,
         "delete_documents" => {
             let args: delete_documents::DeleteDocumentsArgs = serde_json::from_value(args)
                 .map_err(|e| {

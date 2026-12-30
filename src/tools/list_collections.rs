@@ -11,19 +11,21 @@ fn cache_stats_line() -> String {
     )
 }
 
-pub fn list_collections(db: &Arc<Mutex<Db>>) -> anyhow::Result<String> {
-    let db_guard = crate::db::lock_db(db)?;
-    let collections = db_guard.list_collections()?;
-    if collections.is_empty() {
-        return Ok(format!("No collections yet.\n{}", cache_stats_line()));
-    }
+pub async fn list_collections(db: &Arc<Mutex<Db>>) -> anyhow::Result<String> {
+    crate::db::run_db(db, |db_guard| {
+        let collections = db_guard.list_collections()?;
+        if collections.is_empty() {
+            return Ok(format!("No collections yet.\n{}", cache_stats_line()));
+        }
 
-    let lines: Vec<String> = collections.iter().map(format_collection).collect();
-    Ok(format!(
-        "Database collections:\n{}\n{}",
-        lines.join("\n"),
-        cache_stats_line()
-    ))
+        let lines: Vec<String> = collections.iter().map(format_collection).collect();
+        Ok(format!(
+            "Database collections:\n{}\n{}",
+            lines.join("\n"),
+            cache_stats_line()
+        ))
+    })
+    .await
 }
 
 fn format_collection(c: &CollectionInfo) -> String {

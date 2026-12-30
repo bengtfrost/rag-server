@@ -15,19 +15,6 @@ mod tests;
 /// cannot balloon.
 pub(crate) const SQL_PARAM_CHUNK: usize = 500;
 
-/// Lock the `Db` mutex, converting poison (a prior panic while holding
-/// the lock) into an error rather than panicking the caller's thread.
-///
-/// Used by the tool layer where the operation is fast (microseconds).
-/// Slow operations should use `run_db` (P1b-b) so they land on the
-/// blocking pool instead of a Tokio worker.
-pub(crate) fn lock_db(
-    db: &std::sync::Arc<std::sync::Mutex<Db>>,
-) -> anyhow::Result<std::sync::MutexGuard<'_, Db>> {
-    db.lock()
-        .map_err(|e| anyhow::anyhow!("db mutex poisoned: {e}"))
-}
-
 /// Run a synchronous `Db` closure on Tokio's blocking thread pool.
 /// Prevents synchronous `rusqlite` work from starving Tokio workers.
 ///
