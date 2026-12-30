@@ -104,6 +104,8 @@ impl Db {
         let mut fetch = k;
         let mut total_count: Option<usize> = None;
         loop {
+            #[cfg(test)]
+            record_knn_fetch(fetch);
             let mut stmt = self.conn.prepare_cached(SQL)?;
             let rows = stmt.query_map(params![coll, emb_json, fetch as i64, k as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -179,6 +181,8 @@ impl Db {
         let mut fetch = shortlist.max(k);
         let mut total_count: Option<usize> = None;
         loop {
+            #[cfg(test)]
+            record_knn_fetch(fetch);
             let mut stmt = self.conn.prepare_cached(SQL)?;
             let rows = stmt.query_map(params![coll, emb_json, fetch as i64, k as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -495,5 +499,204 @@ mod to_similarity_tests {
         let out = to_similarity(&s);
         assert_eq!(out.len(), 1);
         assert!((out[0].1 - 1.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Final `k` width requested from vec0 by the most recent search on
+    /// this thread. Test-only observability for the KNN widening loop.
+    static LAST_KNN_FETCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_knn_fetch(fetch: usize) {
+    LAST_KNN_FETCH.with(|cell| cell.set(fetch));
+}
+
+#[cfg(test)]
+fn last_knn_fetch() -> usize {
+    LAST_KNN_FETCH.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod knn_widening {
+    use std::collections::HashSet;
+
+    use super::Db;
+    use super::last_knn_fetch;
+
+    fn test_db() -> Db {
+        Db::new(":memory:").expect("test DB open — is vec0.so installed?")
+    }
+
+    /// Shared 1024-dim embedding — every chunk and every query uses the same
+    /// vector, so only the `docs.active = 1` join decides which rows survive.
+    fn shared_embedding() -> Vec<f32> {
+        vec![0.1f32; 1024]
+    }
+
+    fn seed_generation(db: &mut Db, coll: &str, parent: &str, n: usize) {
+        let chunks: Vec<String> = (0..n).map(|i| format!("{parent} chunk {i}")).collect();
+        let embs: Vec<Vec<f32>> = (0..n).map(|_| shared_embedding()).collect();
+        db.insert_chunks(coll, parent, &chunks, &embs)
+            .expect("insert_chunks");
+    }
+
+    fn active_chunk_ids(db: &Db, coll: &str) -> HashSet<String> {
+        let mut stmt = db
+            .test_conn()
+            .prepare("SELECT id FROM docs WHERE collection = ? AND active = 1")
+            .unwrap();
+        let ids: Vec<String> = stmt
+            .query_map([coll], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        ids.into_iter().collect()
+    }
+
+    /// vec0 applies `k` during the scan before the `docs.active = 1` join.
+    /// Pre-fix, three stale 10-chunk generations filled every slot and the
+    /// active generation's 5 chunks were invisible to a k=5 query.
+    #[test]
+    fn brute_force_search_not_starved_by_inactive_generations() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+
+        seed_generation(&mut db, "c", "p", 10); // gen 1 — inactive
+        seed_generation(&mut db, "c", "p", 10); // gen 2 — inactive
+        seed_generation(&mut db, "c", "p", 10); // gen 3 — inactive
+        seed_generation(&mut db, "c", "p", 5); // gen 4 — active
+
+        let active = active_chunk_ids(&db, "c");
+        assert_eq!(active.len(), 5, "seed should leave exactly 5 active chunks");
+
+        let results = db.search("c", shared_embedding(), 5, 8).unwrap();
+        assert_eq!(results.len(), 5, "expected 5 active hits, got {results:?}");
+        for (id, _, _) in &results {
+            assert!(
+                active.contains(id),
+                "inactive generation leaked into results: {id}"
+            );
+        }
+    }
+
+    /// Same starvation shape as the brute-force test, but exercising the
+    /// two-stage int8 coarse shortlist + f32 rescore path.
+    #[test]
+    fn rescore_search_not_starved_by_inactive_generations() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+
+        seed_generation(&mut db, "c", "p", 10); // gen 1 — inactive
+        seed_generation(&mut db, "c", "p", 10); // gen 2 — inactive
+        seed_generation(&mut db, "c", "p", 10); // gen 3 — inactive
+        seed_generation(&mut db, "c", "p", 5); // gen 4 — active
+        db.enable_rescore("c").unwrap();
+
+        let active = active_chunk_ids(&db, "c");
+        assert_eq!(active.len(), 5, "seed should leave exactly 5 active chunks");
+
+        let results = db.search("c", shared_embedding(), 4, 8).unwrap();
+        assert_eq!(results.len(), 4, "expected 4 active hits, got {results:?}");
+        for (id, _, _) in &results {
+            assert!(
+                active.contains(id),
+                "inactive generation leaked into results: {id}"
+            );
+        }
+    }
+
+    /// Guards against a naive "always fetch the whole table" fix: when no
+    /// rows are filtered out by the join, the loop must fetch exactly `k`.
+    #[test]
+    fn healthy_collection_fetches_only_k() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        seed_generation(&mut db, "c", "p", 20);
+
+        let results = db.search("c", shared_embedding(), 5, 8).unwrap();
+        assert_eq!(results.len(), 5);
+        assert_eq!(
+            last_knn_fetch(),
+            5,
+            "widening must not trigger when no rows are filtered out"
+        );
+    }
+
+    /// Widening must stop at the collection's row count — never loop past
+    /// the whole table.
+    #[test]
+    fn widening_is_bounded_by_collection_row_count() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        seed_generation(&mut db, "c", "p", 10); // gen 1 — inactive
+        seed_generation(&mut db, "c", "p", 2); // gen 2 — active
+
+        let active = active_chunk_ids(&db, "c");
+        assert_eq!(active.len(), 2, "seed should leave exactly 2 active chunks");
+
+        let results = db.search("c", shared_embedding(), 5, 8).unwrap();
+        assert_eq!(
+            results.len(),
+            2,
+            "expected the 2 active hits, got {results:?}"
+        );
+        for (id, _, _) in &results {
+            assert!(
+                active.contains(id),
+                "inactive generation leaked into results: {id}"
+            );
+        }
+        assert!(
+            last_knn_fetch() <= 12,
+            "widening exceeded collection row count: {}",
+            last_knn_fetch()
+        );
+    }
+
+    /// Borderline case: the first fetch returns `k - 1` active rows because
+    /// one inactive row consumed a slot; widening must recover the full `k`.
+    #[test]
+    fn exactly_k_active_rows_after_widening() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        seed_generation(&mut db, "c", "p", 1); // gen 1 — inactive
+        seed_generation(&mut db, "c", "p", 5); // gen 2 — active
+
+        let active = active_chunk_ids(&db, "c");
+        assert_eq!(active.len(), 5, "seed should leave exactly 5 active chunks");
+
+        let results = db.search("c", shared_embedding(), 5, 8).unwrap();
+        assert_eq!(results.len(), 5, "expected 5 active hits, got {results:?}");
+        for (id, _, _) in &results {
+            assert!(
+                active.contains(id),
+                "inactive generation leaked into results: {id}"
+            );
+        }
+    }
+
+    /// Every row inactive: widening exhausts the collection and returns an
+    /// empty result — not an error, and not an infinite loop.
+    #[test]
+    fn all_rows_inactive_returns_empty_not_error() {
+        let mut db = test_db();
+        db.insert_collection("c").unwrap();
+        seed_generation(&mut db, "c", "p", 6);
+        db.test_conn()
+            .execute("UPDATE docs SET active = 0 WHERE collection = 'c'", [])
+            .unwrap();
+
+        let results = db
+            .search("c", shared_embedding(), 5, 8)
+            .expect("all-inactive collection must not error");
+        assert!(results.is_empty(), "expected no hits, got {results:?}");
+        assert_eq!(
+            last_knn_fetch(),
+            6,
+            "widening should stop once the whole collection has been scanned"
+        );
     }
 }

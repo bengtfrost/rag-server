@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.3
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.4
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -656,7 +656,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.1.3`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.1.4`).                    |
 
 ### How to use the container
 
@@ -665,7 +665,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.1.3
+docker pull ghcr.io/bengtfrost/rag-server:v3.1.4
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -677,6 +677,32 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.1.4 — 2026-12-30
+
+Test-only release — **no production behavior changes** — CLI flags, MCP tool
+schemas, and database layouts are unchanged. **86 tests pass** (up from 80),
+and `cargo fmt --all --check` and
+`cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings`
+are clean.
+
+#### Internal
+
+- **Regression coverage for the v3.1.3 KNN-widening fix** — new
+  `#[cfg(test)] mod knn_widening` in `src/db/search.rs` with six tests:
+  - brute-force and rescore search are not starved by inactive generations
+    (3×10 inactive chunks + 5 active chunks);
+  - healthy collections fetch only `k` (widening does not trigger when
+    nothing is filtered out);
+  - widening is bounded by the collection's row count (10 inactive + 2
+    active, `knn_fetch <= 12`);
+  - exactly `k` active rows are recovered after widening (1 inactive + 5
+    active);
+  - an all-inactive collection returns an empty result instead of erroring
+    or looping forever.
+- **Test-only observability seam:** a `#[cfg(test)]` thread-local
+  (`LAST_KNN_FETCH`) records the final KNN fetch width requested from vec0;
+  it is compiled out of non-test builds.
 
 ### v3.1.3 — 2026-12-30
 
