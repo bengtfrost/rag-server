@@ -1740,7 +1740,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rag-server-mcp"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "anyhow",
  "clap",

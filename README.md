@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.2.0
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.2.1
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -688,7 +688,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.2.0`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.2.1`).                    |
 
 ### How to use the container
 
@@ -697,7 +697,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.2.0
+docker pull ghcr.io/bengtfrost/rag-server:v3.2.1
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -709,6 +709,38 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.2.1 — 2027-01-01
+
+Test-only release — **no production behavior changes** — the server
+binary, CLI flags, MCP tool schemas, and database layouts are unchanged.
+**100 tests pass** (96 unit + 4 stdio integration), and
+`cargo fmt --all --check` and
+`cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings`
+are clean.
+
+#### Internal
+
+- **Stdio integration tests are now hermetic.** `tests/stdio_protocol.rs`
+  pins `RAG_RESOURCES_DIR` to the checkout's `resources/` directory, so
+  the spawned server always finds `tokenizer.json` and
+  `extensions/vec0.so` regardless of where the binary was compiled from.
+  Previously a `cargo package` verification build (whose embedded
+  `CARGO_MANIFEST_DIR` is the packaged copy under `target/package/`,
+  which has no gitignored `vec0.so`) could leave a debug binary that
+  failed at startup with `vec0.so: cannot open shared object file: No
+  such file or directory`, causing all four integration tests to fail
+  with an opaque `server closed stdout`.
+- **Early-exit diagnostics.** Integration-test failures now include the
+  server's captured stderr on timeout, on premature stdout close, and on
+  non-zero exit, so startup errors are actionable instead of a bare
+  channel-closed panic.
+
+#### Container
+
+```bash
+docker pull ghcr.io/bengtfrost/rag-server:v3.2.1
+```
 
 ### v3.2.0 — 2027-01-01
 
