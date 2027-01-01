@@ -170,6 +170,159 @@ async fn wait_for_shutdown_signal() -> ShutdownReason {
 /// unbounded line and exhaust server memory.
 const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 
+/// Latest MCP protocol revision implemented by this server. Requests that
+/// do not negotiate a legacy revision (including stateless clients that
+/// never send `initialize`) are answered against this revision.
+const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Legacy protocol revisions still honoured for stateful clients. An
+/// `initialize` request that explicitly asks for one of these gets it
+/// echoed back, so pre-2026 clients keep the revision they negotiated.
+const LEGACY_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// `serverInfo.name` advertised in `initialize` and `server/discover`.
+const SERVER_INFO_NAME: &str = "rag-server-mcp";
+
+/// Pick the protocol revision to answer with. Legacy revisions are echoed
+/// only when the client explicitly names one; anything else (including no
+/// version at all, as in stateless 2026-07-28 dispatch) gets the current
+/// revision.
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|v| LEGACY_PROTOCOL_VERSIONS.iter().copied().find(|&c| c == v))
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+}
+
+fn server_capabilities() -> Value {
+    json!({ "tools": {} })
+}
+
+fn server_info() -> Value {
+    json!({
+        "name": SERVER_INFO_NAME,
+        "version": env!("CARGO_PKG_VERSION")
+    })
+}
+
+/// `initialize` result. Stateless clients skip this entirely; stateful
+/// clients still get a full, version-negotiated handshake.
+fn initialize_result(req: &Value) -> Value {
+    let requested = req["params"]["protocolVersion"].as_str();
+    json!({
+        "protocolVersion": negotiate_protocol_version(requested),
+        "capabilities": server_capabilities(),
+        "serverInfo": server_info()
+    })
+}
+
+/// `server/discover` result (MCP 2026-07-28): the stateless equivalent of
+/// an `initialize` response — no session state implied.
+fn discover_result() -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": server_capabilities(),
+        "serverInfo": server_info()
+    })
+}
+
+/// Extract the optional MCP 2026-07-28 `_meta` client hints from a
+/// request's `params`. Missing or malformed keys are tolerated and yield
+/// `None` — they only feed debug tracing, never dispatch.
+fn meta_client_info(req: &Value) -> (Option<&str>, Option<&str>) {
+    let meta = &req["params"]["_meta"];
+    let client_name = meta["io.modelcontextprotocol/clientInfo"]["name"].as_str();
+    let protocol_version = meta["io.modelcontextprotocol/protocolVersion"].as_str();
+    (client_name, protocol_version)
+}
+
+/// Outcome of dispatching one JSON-RPC request, before any I/O.
+///
+/// Split out from the stdin loop so the protocol layer — stateless-first
+/// dispatch, legacy `initialize`, `server/discover`, notifications — can
+/// be unit-tested without spawning a server or opening a database.
+#[derive(Debug)]
+enum Dispatch {
+    /// Nothing to write to stdout (notifications, unknown notifications).
+    Silent,
+    /// A complete JSON-RPC response ready to frame onto stdout.
+    Respond(Value),
+    /// A tool invocation for the async tool path.
+    ToolCall {
+        name: String,
+        args: Value,
+        id: Value,
+        is_notification: bool,
+    },
+}
+
+fn respond_or_silent(is_notification: bool, id: Value, result: Value) -> Dispatch {
+    if is_notification {
+        Dispatch::Silent
+    } else {
+        Dispatch::Respond(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result
+        }))
+    }
+}
+
+/// Dispatch a parsed JSON-RPC request.
+///
+/// Stateless-first: `tools/list`, `tools/call`, `server/discover` and
+/// `ping` all work on the very first message, with no prior `initialize`
+/// or `notifications/initialized`. Legacy stateful clients keep working
+/// because `initialize` is still answered (with version negotiation) and
+/// `notifications/*` are accepted as silent no-ops.
+fn dispatch(req: &Value) -> Dispatch {
+    let method = req["method"].as_str().unwrap_or("");
+    // JSON-RPC 2.0 §4.1: notifications are requests without an `id`
+    // member. They never receive a response.
+    let is_notification = req.get("id").is_none();
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => {
+            if is_notification {
+                Dispatch::Silent
+            } else {
+                Dispatch::Respond(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": initialize_result(req)
+                }))
+            }
+        }
+        "server/discover" => respond_or_silent(is_notification, id, discover_result()),
+        "ping" => respond_or_silent(is_notification, id, json!({})),
+        "tools/list" => respond_or_silent(is_notification, id, json!({ "tools": list_tools() })),
+        "tools/call" => Dispatch::ToolCall {
+            name: req["params"]["name"].as_str().unwrap_or("").to_string(),
+            args: req["params"]["arguments"].clone(),
+            id,
+            is_notification,
+        },
+        // `notifications/initialized` and any other `notifications/*` are
+        // accepted as no-ops with no stdout output.
+        m if m.starts_with("notifications/") => Dispatch::Silent,
+        other => {
+            if is_notification {
+                Dispatch::Silent
+            } else {
+                // JSON-RPC 2.0 §5.1: unknown method with an id → -32601.
+                Dispatch::Respond(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("Method not found: {other}")
+                    }
+                }))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 enum StdinLine {
     Line(Vec<u8>),
@@ -378,52 +531,45 @@ async fn run_server() -> anyhow::Result<()> {
         // JSON-RPC 2.0 §4.1: notifications are requests without an `id`
         // member. They never receive a response.
         let is_notification = req.get("id").is_none();
-        debug!(method, is_notification, "Received JSON-RPC request");
+        let (client_name, client_protocol) = meta_client_info(&req);
+        debug!(
+            method,
+            is_notification,
+            client = client_name.unwrap_or(""),
+            protocol_version = client_protocol.unwrap_or(""),
+            "Received JSON-RPC request"
+        );
 
-        match method {
-            "initialize" => {
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": &req["id"],
-                    "result": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": { "tools": {} },
-                        "serverInfo": {
-                            "name": "sovereign-rag-rust",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }
-                });
-                if !is_notification {
-                    let _ = resp_tx.send(resp.to_string()).await;
+        match dispatch(&req) {
+            Dispatch::Silent => {
+                if method == "notifications/initialized" {
+                    info!(
+                        client = client_name.unwrap_or(""),
+                        protocol_version = client_protocol.unwrap_or(""),
+                        "Client completed MCP initialization handshake"
+                    );
+                } else {
+                    debug!(method, "Ignoring notification (no response)");
                 }
             }
-            "notifications/initialized" => {
-                info!("Client completed MCP initialization handshake");
+            Dispatch::Respond(resp) => {
+                let _ = resp_tx.send(resp.to_string()).await;
             }
-            "tools/list" => {
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": &req["id"],
-                    "result": { "tools": list_tools() }
-                });
-                if !is_notification {
-                    let _ = resp_tx.send(resp.to_string()).await;
-                }
-            }
-            "tools/call" => {
-                let tool_name = req["params"]["name"].as_str().unwrap_or("").to_string();
+            Dispatch::ToolCall {
+                name: tool_name,
+                args,
+                id,
+                is_notification,
+            } => {
                 // Collection-level tools use `collection`; create/delete
                 // collection use `name`. Record it on the span and on the
                 // completion/error logs so multi-collection logs stay
                 // attributable.
-                let target_collection = req["params"]["arguments"]["collection"]
+                let target_collection = args["collection"]
                     .as_str()
-                    .or_else(|| req["params"]["arguments"]["name"].as_str())
+                    .or_else(|| args["name"].as_str())
                     .unwrap_or("")
                     .to_string();
-                let args = req["params"]["arguments"].clone();
-                let id = req["id"].clone();
 
                 let cfg = Arc::clone(&cfg);
                 let db = Arc::clone(&db);
@@ -439,7 +585,9 @@ async fn run_server() -> anyhow::Result<()> {
                 let span = tracing::info_span!(
                     "tool_call",
                     tool = %tool_name,
-                    collection = %target_collection
+                    collection = %target_collection,
+                    client = client_name.unwrap_or(""),
+                    client_protocol = client_protocol.unwrap_or("")
                 );
                 let tool_name_task = tool_name.clone();
 
@@ -520,22 +668,6 @@ async fn run_server() -> anyhow::Result<()> {
                     }
                 };
                 if !is_notification {
-                    let _ = resp_tx.send(resp.to_string()).await;
-                }
-            }
-            other => {
-                debug!(method = other, "Unknown method");
-                // JSON-RPC 2.0 §5.1: unknown method with an id → -32601.
-                // Notifications get no response.
-                if !is_notification {
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": &req["id"],
-                        "error": {
-                            "code": -32601,
-                            "message": format!("Method not found: {other}")
-                        }
-                    });
                     let _ = resp_tx.send(resp.to_string()).await;
                 }
             }
@@ -668,8 +800,272 @@ async fn run_cli(command: Commands) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_REQUEST_LINE_BYTES, StdinLine, read_stdin_line};
+    use super::{
+        Dispatch, MAX_REQUEST_LINE_BYTES, MCP_PROTOCOL_VERSION, SERVER_INFO_NAME, StdinLine,
+        dispatch, meta_client_info, negotiate_protocol_version, read_stdin_line,
+    };
+    use serde_json::{Value, json};
     use tokio::io::BufReader;
+
+    /// Dispatch a request and unwrap the expected `Respond` outcome.
+    fn respond(req: &Value) -> Value {
+        match dispatch(req) {
+            Dispatch::Respond(v) => v,
+            other => panic!("expected Respond, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stateless_tools_list_works_without_initialize() {
+        // Fresh connection, no `initialize`, no `notifications/initialized`:
+        // MCP 2026-07-28 stateless-first dispatch answers immediately.
+        let v = respond(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list"
+        }));
+        assert_eq!(v["jsonrpc"], "2.0");
+        assert_eq!(v["id"], 1);
+        let tools = v["result"]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in [
+            "query",
+            "ingest_file",
+            "ingest_directory",
+            "add_documents",
+            "delete_documents",
+            "rollback_document",
+            "list_collections",
+            "config_dump",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+    }
+
+    #[test]
+    fn stateless_tools_call_works_without_initialize() {
+        let d = dispatch(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "list_collections",
+                "arguments": {}
+            }
+        }));
+        match d {
+            Dispatch::ToolCall {
+                name,
+                args,
+                id,
+                is_notification,
+            } => {
+                assert_eq!(name, "list_collections");
+                assert_eq!(args, json!({}));
+                assert_eq!(id, 2);
+                assert!(!is_notification);
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn server_discover_response_schema() {
+        let v = respond(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "server/discover"
+        }));
+        assert_eq!(v["id"], 3);
+        assert_eq!(v["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(v["result"]["protocolVersion"], "2026-07-28");
+        assert_eq!(v["result"]["capabilities"], json!({ "tools": {} }));
+        assert_eq!(v["result"]["serverInfo"]["name"], SERVER_INFO_NAME);
+        assert_eq!(v["result"]["serverInfo"]["name"], "rag-server-mcp");
+        assert_eq!(
+            v["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+
+    #[test]
+    fn ping_works_without_initialize() {
+        let v = respond(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "ping"
+        }));
+        assert_eq!(v["result"], json!({}));
+    }
+
+    #[test]
+    fn params_meta_is_tolerated_and_extracted() {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": { "tools": {} },
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "goose",
+                        "version": "1.64.0"
+                    },
+                    "traceparent": "00-abc-def-01"
+                }
+            }
+        });
+        // `_meta` must never break dispatch.
+        let v = respond(&req);
+        assert!(v["result"]["tools"].as_array().is_some());
+        let (client, protocol) = meta_client_info(&req);
+        assert_eq!(client, Some("goose"));
+        assert_eq!(protocol, Some("2026-07-28"));
+
+        // Omitted `_meta` is equally fine.
+        let bare = json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"});
+        assert!(respond(&bare)["result"]["tools"].as_array().is_some());
+        assert_eq!(meta_client_info(&bare), (None, None));
+
+        // Partially-populated / weirdly-typed `_meta` degrades to None.
+        let odd = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/list",
+            "params": { "_meta": { "io.modelcontextprotocol/clientInfo": "not-an-object" } }
+        });
+        assert!(respond(&odd)["result"]["tools"].as_array().is_some());
+        assert_eq!(meta_client_info(&odd), (None, None));
+    }
+
+    #[test]
+    fn legacy_stateful_handshake_flow() {
+        // initialize → notifications/initialized → tools/list → tools/call
+        let init = respond(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "legacy-client", "version": "1.0" }
+            }
+        }));
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(init["result"]["capabilities"], json!({ "tools": {} }));
+        assert_eq!(init["result"]["serverInfo"]["name"], "rag-server-mcp");
+        assert_eq!(
+            init["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+
+        // Notification: no id, and no stdout output.
+        assert!(matches!(
+            dispatch(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            })),
+            Dispatch::Silent
+        ));
+
+        let list = respond(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }));
+        assert!(list["result"]["tools"].as_array().is_some());
+
+        match dispatch(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "query", "arguments": { "collection": "c", "query": "q" } }
+        })) {
+            Dispatch::ToolCall { name, id, .. } => {
+                assert_eq!(name, "query");
+                assert_eq!(id, 3);
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protocol_version_negotiation() {
+        assert_eq!(negotiate_protocol_version(None), "2026-07-28");
+        assert_eq!(negotiate_protocol_version(Some("2026-07-28")), "2026-07-28");
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        // Unknown revisions fall forward to the current protocol.
+        assert_eq!(negotiate_protocol_version(Some("1999-01-01")), "2026-07-28");
+        assert_eq!(negotiate_protocol_version(Some("")), "2026-07-28");
+    }
+
+    #[test]
+    fn initialize_without_protocol_version_defaults_to_current() {
+        let init = respond(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "capabilities": {}, "clientInfo": { "name": "x", "version": "1" } }
+        }));
+        assert_eq!(init["result"]["protocolVersion"], "2026-07-28");
+    }
+
+    #[test]
+    fn notifications_produce_no_response() {
+        // `notifications/*` never write to stdout, with or without params.
+        for method in [
+            "notifications/initialized",
+            "notifications/cancelled",
+            "notifications/progress",
+            "notifications/roots/list_changed",
+        ] {
+            assert!(
+                matches!(
+                    dispatch(&json!({ "jsonrpc": "2.0", "method": method })),
+                    Dispatch::Silent
+                ),
+                "{method} should be silent"
+            );
+        }
+        // A notification-style call to a request method is also silent.
+        assert!(matches!(
+            dispatch(&json!({ "jsonrpc": "2.0", "method": "tools/list" })),
+            Dispatch::Silent
+        ));
+        assert!(matches!(
+            dispatch(&json!({ "jsonrpc": "2.0", "method": "server/discover" })),
+            Dispatch::Silent
+        ));
+        assert!(matches!(
+            dispatch(&json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": { "name": "clear_cache", "arguments": {} }
+            })),
+            Dispatch::ToolCall {
+                is_notification: true,
+                ..
+            }
+        ));
+        // Unknown method as a notification: no -32601 frame.
+        assert!(matches!(
+            dispatch(&json!({ "jsonrpc": "2.0", "method": "bogus/method" })),
+            Dispatch::Silent
+        ));
+    }
+
+    #[test]
+    fn unknown_method_with_id_returns_method_not_found() {
+        let v = respond(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "bogus/method"
+        }));
+        assert_eq!(v["error"]["code"], -32601);
+    }
 
     #[tokio::test]
     async fn reads_newline_terminated_lines_then_eof() {

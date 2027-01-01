@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.1.4
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.2.0
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -21,12 +21,40 @@ By bypassing the "PCIe dinosaur" and utilizing **Unified Memory Architecture (UM
 
 ## 📡 Communication Model
 
-The Rust RAG server is **not an HTTP server**. It communicates via:
+The Rust RAG server is **not an HTTP server**. It has three distinct communication paths, and only one of them speaks MCP:
 
-| Mode                | Protocol     | Description                                                                                        |
-| ------------------- | ------------ | -------------------------------------------------------------------------------------------------- |
-| **MCP Server Mode** | STDIO        | Started as a subprocess by Goose (or any MCP client). Uses stdin/stdout for JSON-RPC 2.0 messages. |
-| **CLI Mode**        | Command-line | Run directly from the terminal with subcommands (e.g. `query`, `ingest-file`).                     |
+| Mode                     | Transport                     | Protocol                                                                                                    |
+| ------------------------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| **MCP Server Mode**      | STDIO (stdin/stdout)          | JSON-RPC 2.0 framed as NDJSON (one JSON object per line) over stdin/stdout; all logs go strictly to stderr. |
+| **CLI Mode**             | `argv` subcommands            | Direct OS process execution — arguments, env vars, plain-text stdout/stderr, standard exit codes.           |
+| **Outbound Inference**   | HTTP (outbound only, reqwest) | REST over HTTP to llama.cpp / OpenAI-compatible endpoints. Not JSON-RPC, not MCP.                           |
+
+### MCP Server Mode (stdio)
+
+Started as a subprocess by Goose (or any MCP client). stdin and stdout carry **JSON-RPC 2.0 (NDJSON)** — one message per line — while tracing logs are written **only to stderr** so they can never corrupt the protocol stream. Request lines are capped at 1 MiB and invalid UTF-8 is answered with a `-32700` parse error rather than terminating the server.
+
+Both client styles are supported on the same transport:
+
+- **Stateless MCP 2026-07-28** — `tools/list`, `tools/call`, `server/discover` and `ping` are answered immediately on the first request; no `initialize` handshake is required. `server/discover` returns `protocolVersion: "2026-07-28"`, `capabilities: { "tools": {} }` and `serverInfo`. Optional `params._meta` objects (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`, `io.modelcontextprotocol/clientInfo`, custom trace keys) are accepted and traced on stderr.
+- **Legacy stateful clients** — `initialize` is still answered with `protocolVersion` negotiation (`2026-07-28` by default, or the echoed legacy revision such as `2025-06-18` / `2025-03-26` / `2024-11-05` when explicitly requested), `capabilities: { "tools": {} }` and `serverInfo`. `notifications/*` (including `notifications/initialized`) are accepted as silent no-ops with no stdout output.
+
+Quick stdio probes (one JSON object per line; responses on stdout, logs on stderr):
+
+```bash
+# Stateless probe — answered without initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"server/discover"}' \
+  | rag-server-mcp
+
+# Legacy stateful probe — protocolVersion is negotiated/echoed
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}' \
+  | rag-server-mcp
+```
+
+### CLI Mode (`argv`)
+
+Run directly from the terminal or a shell with positional subcommands (e.g. `rag-server-mcp query`, `rag-server-mcp ingest-file`). It takes OS arguments and environment variables, prints plain text (results on stdout, logs on stderr), and returns standard Unix exit codes. CLI mode does **not** use JSON-RPC, MCP, or the in-memory MCP query cache.
+
+### Outbound Inference (HTTP)
 
 **HTTP is only used outbound** — the RAG server calls *whichever* OpenAI-compatible endpoints you configure:
 
@@ -313,6 +341,10 @@ extensions:
     name: rag
     type: stdio
     cmd: $HOME/.config/rag-server/target/release/rag-server-mcp
+    args: []
+    env:
+      # Keep stderr diagnostics clean during Goose sessions.
+      RUST_LOG: "rag_server_mcp=info,warn"
     timeout: 7200
 ```
 
@@ -638,9 +670,9 @@ The project is continuously built, tested, and published via GitHub Actions.
 | Stage            | Description                                                                                                                                            |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Preflight**    | Verifies base images and `vec0.so` download URLs (since v2.6.0: the PhotoStructure npm tarball). Fails fast before the ~15 min build.                  |
-| **Lint**         | `cargo fmt --all --check` and `cargo clippy --all-targets -- -W clippy::pedantic -D warnings`. Warnings are errors.                                    | 
+| **Lint & Test**  | `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings` (warnings are errors), and `cargo test --locked --all-targets` (unit + stdio integration tests). |
 | **Build & Push** | Multi-stage `Containerfile` based on **Debian Trixie**. Builds multi-arch Rust binary and pushes to GHCR.                                              |
-| **Smoke Tests**  | Pulls `sha-<commit>` tag and asserts **output**, not just exit code.                                                                                   |
+| **Smoke Tests**  | Pulls `sha-<commit>` tag and asserts binary presence and CLI **output**, not just exit code.                                                           |
 | **Cleanup**      | Weekly. Keeps the 10 most recent tagged images, protects `latest` and `vX.Y.Z`.                                                                        |
 
 ### Multi-architecture support
@@ -656,7 +688,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.1.4`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.2.0`).                    |
 
 ### How to use the container
 
@@ -665,7 +697,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.1.4
+docker pull ghcr.io/bengtfrost/rag-server:v3.2.0
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -677,6 +709,73 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.2.0 — 2027-01-01
+
+MCP protocol release — **stateless MCP 2026-07-28 support** plus full
+backwards compatibility for legacy stateful clients. **No breaking
+changes** — CLI flags, MCP tool schemas, and database layouts are
+unchanged, and clients that still send `initialize` keep the exact
+handshake they had before. **100 tests pass** (96 unit + 4 stdio
+integration, up from 86), and `cargo fmt --all --check` and
+`cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings`
+are clean.
+
+#### Protocol
+
+- **Stateless-first dispatch.** `tools/list`, `tools/call`,
+  `server/discover` and `ping` are answered on the very first JSON-RPC
+  request over stdio — no `initialize` or `notifications/initialized`
+  handshake required, and no session-state gate anywhere in the loop.
+- **`server/discover` implemented.** Returns `protocolVersion:
+  "2026-07-28"`, `capabilities: { "tools": {} }` and `serverInfo`
+  (`name: "rag-server-mcp"`, `version` from `Cargo.toml`).
+- **Protocol version negotiation.** `initialize` answers `2026-07-28`
+  when requested or unspecified, and echoes supported legacy revisions
+  (`2025-06-18`, `2025-03-26`, `2024-11-05`) when a legacy client
+  explicitly asks for one. `serverInfo.name` is now `rag-server-mcp`
+  (was `sovereign-rag-rust`) in both `initialize` and `server/discover`.
+- **`params._meta` tolerated and traced.** MCP 2026-07-28 `_meta`
+  objects (`io.modelcontextprotocol/protocolVersion`,
+  `io.modelcontextprotocol/clientCapabilities`,
+  `io.modelcontextprotocol/clientInfo`, custom trace keys) are accepted
+  on every request; client name and protocol version are recorded in
+  debug tracing and on the `tool_call` span (stderr only).
+- **Silent notifications.** `notifications/initialized` and any other
+  `notifications/*` (with or without an `id`) are accepted as no-ops
+  with zero stdout output.
+- **Hardening preserved.** 1 MiB input-line cap, invalid UTF-8 /
+  oversized-line `-32700` recovery, and stderr-only logging are
+  unchanged and covered end-to-end.
+
+#### Documentation
+
+- **Communication Model rewritten** to distinguish the three paths:
+  MCP Server Mode (stdio, JSON-RPC 2.0 NDJSON, stateless + legacy
+  stateful), CLI Mode (`argv`, plain text, exit codes — no MCP), and
+  Outbound Inference (REST over HTTP via reqwest — not JSON-RPC/MCP).
+  Includes ready-to-run stateless and legacy stdio probes.
+- Goose configuration example updated with the `env: RUST_LOG` block;
+  CI/CD table now lists the `cargo test` stage and matches the `--locked`
+  clippy invocation.
+
+#### Tests
+
+- 10 new unit tests in `src/main.rs`: stateless `tools/list` and
+  `tools/call`, `server/discover` schema, `ping`, `_meta` tolerance and
+  extraction, legacy `initialize → notifications/initialized →
+  tools/list → tools/call` flow, version negotiation, notification
+  silence, and `-32601` for unknown methods.
+- New `tests/stdio_protocol.rs` (4 integration tests) driving the real
+  binary over NDJSON: stateless probe with no `initialize`, legacy
+  handshake, invalid UTF-8 + oversized-line recovery with silent
+  notifications, and `_meta` over the wire.
+
+#### Container
+
+```bash
+docker pull ghcr.io/bengtfrost/rag-server:v3.2.0
+```
 
 ### v3.1.4 — 2026-12-30
 
