@@ -7,11 +7,12 @@
 //! stand-in.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -22,11 +23,22 @@ const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
+/// Repo resources dir (`tokenizer.json` + `extensions/vec0.so`).
+///
+/// Pinned explicitly so the tests don't depend on where the server binary
+/// was compiled from — e.g. a `cargo package` verification build embeds
+/// the packaged crate copy as `CARGO_MANIFEST_DIR`, which has no gitignored
+/// `vec0.so` and would otherwise fail at startup.
+fn resources_dir() -> String {
+    format!("{}/resources", env!("CARGO_MANIFEST_DIR"))
+}
+
 struct Server {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     responses: Receiver<String>,
-    stderr_handle: Option<thread::JoinHandle<String>>,
+    stderr: Arc<Mutex<String>>,
+    stderr_handle: Option<thread::JoinHandle<()>>,
     db_path: PathBuf,
 }
 
@@ -42,6 +54,7 @@ impl Server {
 
         let mut child = Command::new(exe)
             .env("RAG_DB_PATH", &db_path)
+            .env("RAG_RESOURCES_DIR", resources_dir())
             .env("RUST_LOG", "rag_server_mcp=info")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -62,25 +75,37 @@ impl Server {
                 }
             }
         });
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_thread = Arc::clone(&stderr_buf);
         let stderr_handle = thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = BufReader::new(stderr).read_to_string(&mut buf);
-            buf
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(mut buf) = stderr_buf_thread.lock() {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
         });
 
         Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             responses,
+            stderr: stderr_buf,
             stderr_handle: Some(stderr_handle),
             db_path,
         }
     }
 
+    fn stderr_snapshot(&self) -> String {
+        self.stderr.lock().map_or_default(|buf| buf.clone())
+    }
+
     fn send_raw(&mut self, bytes: &[u8]) {
-        self.stdin.write_all(bytes).expect("write request bytes");
-        self.stdin.write_all(b"\n").expect("write newline");
-        self.stdin.flush().expect("flush stdin");
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(bytes).expect("write request bytes");
+        stdin.write_all(b"\n").expect("write newline");
+        stdin.flush().expect("flush stdin");
     }
 
     fn send(&mut self, value: &Value) {
@@ -92,8 +117,19 @@ impl Server {
     fn recv(&self) -> Value {
         let line = match self.responses.recv_timeout(RESPONSE_TIMEOUT) {
             Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => panic!("timed out waiting for a JSON-RPC frame"),
-            Err(RecvTimeoutError::Disconnected) => panic!("server closed stdout"),
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "timed out waiting for a JSON-RPC frame; stderr so far:\n{}",
+                self.stderr_snapshot()
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                // The server exited before answering (e.g. startup error).
+                // Give the stderr reader a moment to drain the final lines.
+                thread::sleep(Duration::from_millis(50));
+                panic!(
+                    "server closed stdout before responding; stderr:\n{}",
+                    self.stderr_snapshot()
+                );
+            }
         };
         serde_json::from_str(&line)
             .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line:?}"))
@@ -102,15 +138,19 @@ impl Server {
     /// Close stdin (clean EOF shutdown), assert a zero exit status, and
     /// return everything the server logged on stderr.
     fn shutdown(mut self) -> String {
-        drop(self.stdin);
+        drop(self.stdin.take());
         let status = self.child.wait().expect("wait for server");
-        assert!(status.success(), "server exited with {status}");
-        let stderr = self
-            .stderr_handle
+        assert!(
+            status.success(),
+            "server exited with {status}; stderr:\n{}",
+            self.stderr_snapshot()
+        );
+        self.stderr_handle
             .take()
             .expect("stderr handle")
             .join()
             .expect("stderr reader thread");
+        let stderr = self.stderr_snapshot();
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.db_path.display()));
         }
