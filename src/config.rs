@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use dirs::config_dir;
 use std::env;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
@@ -38,6 +39,17 @@ pub struct Config {
     /// Path to `vec0.{so,dylib,dll}` (SQLite vector-search extension), or
     /// [`VEC0_SYSTEM_LOADER`] meaning "let the system dynamic loader find it".
     pub vec0_extension_path: String,
+
+    /// Resolved `resources/` directory, or the empty string when none of
+    /// the candidates existed. Shown by `describe()` so the tokenizer and
+    /// vec0 paths can be traced back to a directory.
+    pub resources_dir: String,
+    /// Which resolution step produced `resources_dir`.
+    pub resources_dir_source: &'static str,
+    /// Which resolution step produced `tokenizer_path`.
+    pub tokenizer_path_source: &'static str,
+    /// Which resolution step produced `vec0_extension_path`.
+    pub vec0_extension_path_source: &'static str,
 
     pub embed_url: String,
     pub rerank_url: String,
@@ -100,13 +112,20 @@ impl Config {
         let _ = std::fs::create_dir_all(&base_dir);
 
         let db_path = env_path("RAG_DB_PATH").unwrap_or_else(|| base_dir.join(DEFAULT_DB_FILENAME));
-        let tokenizer_path = resolve_tokenizer_path(&base_dir);
-        let vec0_extension_path = resolve_vec0_extension_path();
+        let (tokenizer_path, tokenizer_path_source) = resolve_tokenizer_path_with_source(&base_dir);
+        let (vec0_extension_path, vec0_extension_path_source) =
+            resolve_vec0_extension_path_with_source();
+        let (resources_dir, resources_dir_source) = resources_dir_with_source();
 
         let cfg = Self {
             db_path: db_path.to_string_lossy().into_owned(),
             tokenizer_path: tokenizer_path.to_string_lossy().into_owned(),
             vec0_extension_path,
+            resources_dir: resources_dir
+                .map_or_else(String::new, |d| d.to_string_lossy().into_owned()),
+            resources_dir_source,
+            tokenizer_path_source,
+            vec0_extension_path_source,
 
             embed_url: env_string("RAG_EMBED_URL", DEFAULT_EMBED_URL),
             rerank_url: env_string("RAG_RERANK_URL", DEFAULT_RERANK_URL),
@@ -156,11 +175,15 @@ impl Config {
     }
 
     /// Human-readable dump of the fully resolved configuration, with
-    /// source annotations (`env` if the underlying env var was set,
-    /// `default` otherwise). Auth tokens are shown as `<set>`/`<unset>`
-    /// — never printed. Useful for diagnosing "why can't I connect to
-    /// my backend?" — the `RUST_LOG=info` startup line shows paths but
-    /// not endpoints or models.
+    /// source annotations naming the step that actually produced each
+    /// value: `env` (variable present and used), `default` (variable
+    /// absent), `default (env invalid)` / `default (env empty)` when a
+    /// present variable was rejected, and for the resolved paths the
+    /// resolution step itself (env var, resources dir, cwd, config dir,
+    /// system loader). Auth tokens are shown as `<set>`/`<unset>` —
+    /// never printed. Useful for diagnosing "why can't I connect to my
+    /// backend?" — the `RUST_LOG=info` startup line shows paths but not
+    /// endpoints or models.
     ///
     /// Consumed by the `config` CLI subcommand and the `config_dump` MCP
     /// tool. Every field of [`Config`] is printed — if you add a field
@@ -168,158 +191,215 @@ impl Config {
     /// would not catch a missing line, so this doc comment is the
     /// contract).
     ///
-    /// Value column is padded to 60 chars — enough for the longest
-    /// resolved path on a standard install. If a value exceeds 60 the
-    /// `[source]` marker on that line shifts right but the rest of the
-    /// columns stay aligned.
+    /// Both columns are sized from the widest key and value actually
+    /// present, so a long path widens the table for every row instead of
+    /// knocking its own `[source]` marker out of alignment.
     #[must_use]
-    #[allow(clippy::vec_init_then_push)]
+    #[allow(clippy::too_many_lines)]
     pub fn describe(&self) -> String {
-        // Imperative Vec::new() + push() rather than `vec![...]` for
-        // readability: 50+ pushes interleaved with section headers and
-        // blank-line separators. A vec! literal would be one 50-line
-        // expression where inserting a new field (or a future
-        // conditional line) is awkward. clippy prefers the literal
-        // form; this opts out.
-        let env_set = |var: &str| env::var(var).is_ok();
-        let src = |var: &str| if env_set(var) { "env" } else { "default" };
-
-        let fmt_line = |k: &str, v: &str, s: &str| format!("  {k:<28} = {v:<60} [{s}]");
+        let str_src = |v: &str| v.to_string();
+        let db_src = if env_path("RAG_DB_PATH").is_some() {
+            "env RAG_DB_PATH"
+        } else {
+            "config dir default"
+        };
         let tok_disp = |v: &Option<String>| {
-            if v.is_some() {
-                "<set>".to_string()
-            } else {
-                "<unset>".to_string()
-            }
+            if v.is_some() { "<set>" } else { "<unset>" }
+        };
+        let resources_disp = if self.resources_dir.is_empty() {
+            "<none>".to_string()
+        } else {
+            self.resources_dir.clone()
         };
 
-        let mut lines: Vec<String> = Vec::new();
-        lines.push("Resolved configuration:".to_string());
+        // (key, value, source) rows grouped under section headers.
+        let sections: Vec<(&str, Vec<(&str, String, &str)>)> = vec![
+            (
+                "[HTTP pool]",
+                vec![
+                    (
+                        "max_idle_per_host",
+                        self.http_pool_max_idle_per_host.to_string(),
+                        env_parsed_src::<usize>("RAG_HTTP_POOL_MAX_IDLE_PER_HOST"),
+                    ),
+                    (
+                        "idle_timeout_secs",
+                        self.http_pool_idle_timeout_secs.to_string(),
+                        env_parsed_src::<u64>("RAG_HTTP_POOL_IDLE_TIMEOUT_SECS"),
+                    ),
+                ],
+            ),
+            (
+                "[Embed]",
+                vec![
+                    (
+                        "url",
+                        self.embed_url.clone(),
+                        env_string_src("RAG_EMBED_URL"),
+                    ),
+                    (
+                        "model",
+                        self.embed_model.clone(),
+                        env_string_src("RAG_EMBED_MODEL"),
+                    ),
+                    (
+                        "max_retries",
+                        self.embed_max_retries.to_string(),
+                        env_parsed_src::<u32>("RAG_EMBED_MAX_RETRIES"),
+                    ),
+                ],
+            ),
+            (
+                "[Rerank]",
+                vec![
+                    (
+                        "url",
+                        self.rerank_url.clone(),
+                        env_string_src("RAG_RERANK_URL"),
+                    ),
+                    (
+                        "model",
+                        self.rerank_model.clone(),
+                        env_string_src("RAG_RERANK_MODEL"),
+                    ),
+                    (
+                        "k",
+                        self.rerank_candidates.to_string(),
+                        env_parsed_src::<usize>("RAG_RERANK_K"),
+                    ),
+                    (
+                        "min_score",
+                        self.rerank_min_score.to_string(),
+                        env_parsed_src::<f64>("RAG_RERANK_MIN_SCORE"),
+                    ),
+                    (
+                        "min_candidates",
+                        self.rerank_min_candidates.to_string(),
+                        env_parsed_src::<usize>("RAG_RERANK_MIN_CANDIDATES"),
+                    ),
+                ],
+            ),
+            (
+                "[Expand]",
+                vec![
+                    (
+                        "url",
+                        self.expand_url.clone(),
+                        env_string_src("RAG_EXPAND_URL"),
+                    ),
+                    (
+                        "model",
+                        self.expand_model.clone(),
+                        env_string_src("RAG_EXPAND_MODEL"),
+                    ),
+                    (
+                        "auth_token",
+                        str_src(tok_disp(&self.expand_auth_token)),
+                        if env_nonempty("RAG_EXPAND_AUTH_TOKEN").is_some() {
+                            "env (value not shown)"
+                        } else {
+                            "-"
+                        },
+                    ),
+                ],
+            ),
+            (
+                "[Timeouts]",
+                vec![
+                    (
+                        "http_timeout_secs",
+                        self.timeout_secs.to_string(),
+                        env_parsed_src::<u64>("RAG_TIMEOUT_SECS"),
+                    ),
+                    (
+                        "expand_timeout_secs",
+                        self.expand_timeout_secs.to_string(),
+                        env_parsed_src::<u64>("RAG_EXPAND_TIMEOUT_SECS"),
+                    ),
+                ],
+            ),
+            (
+                "[Chunking]",
+                vec![
+                    (
+                        "chunk_size",
+                        self.chunk_size.to_string(),
+                        env_parsed_src::<usize>("RAG_CHUNK_SIZE"),
+                    ),
+                    (
+                        "chunk_overlap",
+                        self.chunk_overlap.to_string(),
+                        env_parsed_src::<usize>("RAG_CHUNK_OVERLAP"),
+                    ),
+                ],
+            ),
+            (
+                "[Concurrency]",
+                vec![
+                    (
+                        "max_concurrent_files",
+                        self.max_concurrent_files.to_string(),
+                        env_parsed_src::<usize>("RAG_MAX_CONCURRENT_FILES"),
+                    ),
+                    (
+                        "embed_batch_size",
+                        self.embed_batch_size.to_string(),
+                        env_parsed_src::<usize>("RAG_BATCH_SIZE"),
+                    ),
+                    (
+                        "max_concurrent_requests",
+                        self.max_concurrent_requests.to_string(),
+                        env_parsed_src::<usize>("RAG_MAX_CONCURRENT_REQUESTS"),
+                    ),
+                ],
+            ),
+            (
+                "[Rescore]",
+                vec![(
+                    "oversample",
+                    self.rescore_oversample.to_string(),
+                    env_parsed_src::<usize>("RAG_RESCORE_OVERSAMPLE"),
+                )],
+            ),
+            (
+                "[Paths]",
+                vec![
+                    ("db_path", self.db_path.clone(), db_src),
+                    ("resources_dir", resources_disp, self.resources_dir_source),
+                    (
+                        "tokenizer_path",
+                        self.tokenizer_path.clone(),
+                        self.tokenizer_path_source,
+                    ),
+                    (
+                        "vec0_extension_path",
+                        self.vec0_extension_path.clone(),
+                        self.vec0_extension_path_source,
+                    ),
+                ],
+            ),
+        ];
 
-        lines.push(String::new());
-        lines.push("[HTTP pool]".to_string());
-        lines.push(fmt_line(
-            "max_idle_per_host",
-            &self.http_pool_max_idle_per_host.to_string(),
-            src("RAG_HTTP_POOL_MAX_IDLE_PER_HOST"),
-        ));
-        lines.push(fmt_line(
-            "idle_timeout_secs",
-            &self.http_pool_idle_timeout_secs.to_string(),
-            src("RAG_HTTP_POOL_IDLE_TIMEOUT_SECS"),
-        ));
+        let key_w = sections
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(k, _, _)| k.len()))
+            .max()
+            .unwrap_or_default();
+        let val_w = sections
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(_, v, _)| v.len()))
+            .max()
+            .unwrap_or_default();
 
-        lines.push(String::new());
-        lines.push("[Embed]".to_string());
-        lines.push(fmt_line("url", &self.embed_url, src("RAG_EMBED_URL")));
-        lines.push(fmt_line("model", &self.embed_model, src("RAG_EMBED_MODEL")));
-        lines.push(fmt_line(
-            "max_retries",
-            &self.embed_max_retries.to_string(),
-            src("RAG_EMBED_MAX_RETRIES"),
-        ));
-
-        lines.push(String::new());
-        lines.push("[Rerank]".to_string());
-        lines.push(fmt_line("url", &self.rerank_url, src("RAG_RERANK_URL")));
-        lines.push(fmt_line(
-            "model",
-            &self.rerank_model,
-            src("RAG_RERANK_MODEL"),
-        ));
-        lines.push(fmt_line(
-            "k",
-            &self.rerank_candidates.to_string(),
-            src("RAG_RERANK_K"),
-        ));
-        lines.push(fmt_line(
-            "min_score",
-            &self.rerank_min_score.to_string(),
-            src("RAG_RERANK_MIN_SCORE"),
-        ));
-        lines.push(fmt_line(
-            "min_candidates",
-            &self.rerank_min_candidates.to_string(),
-            src("RAG_RERANK_MIN_CANDIDATES"),
-        ));
-
-        lines.push(String::new());
-        lines.push("[Expand]".to_string());
-        lines.push(fmt_line("url", &self.expand_url, src("RAG_EXPAND_URL")));
-        lines.push(fmt_line(
-            "model",
-            &self.expand_model,
-            src("RAG_EXPAND_MODEL"),
-        ));
-        lines.push(fmt_line(
-            "auth_token",
-            &tok_disp(&self.expand_auth_token),
-            "-",
-        ));
-
-        lines.push(String::new());
-        lines.push("[Timeouts]".to_string());
-        lines.push(fmt_line(
-            "http_timeout_secs",
-            &self.timeout_secs.to_string(),
-            src("RAG_TIMEOUT_SECS"),
-        ));
-        lines.push(fmt_line(
-            "expand_timeout_secs",
-            &self.expand_timeout_secs.to_string(),
-            src("RAG_EXPAND_TIMEOUT_SECS"),
-        ));
-
-        lines.push(String::new());
-        lines.push("[Chunking]".to_string());
-        lines.push(fmt_line(
-            "chunk_size",
-            &self.chunk_size.to_string(),
-            src("RAG_CHUNK_SIZE"),
-        ));
-        lines.push(fmt_line(
-            "chunk_overlap",
-            &self.chunk_overlap.to_string(),
-            src("RAG_CHUNK_OVERLAP"),
-        ));
-
-        lines.push(String::new());
-        lines.push("[Concurrency]".to_string());
-        lines.push(fmt_line(
-            "max_concurrent_files",
-            &self.max_concurrent_files.to_string(),
-            src("RAG_MAX_CONCURRENT_FILES"),
-        ));
-        lines.push(fmt_line(
-            "embed_batch_size",
-            &self.embed_batch_size.to_string(),
-            src("RAG_BATCH_SIZE"),
-        ));
-        lines.push(fmt_line(
-            "max_concurrent_requests",
-            &self.max_concurrent_requests.to_string(),
-            src("RAG_MAX_CONCURRENT_REQUESTS"),
-        ));
-
-        lines.push(String::new());
-        lines.push("[Rescore]".to_string());
-        lines.push(fmt_line(
-            "oversample",
-            &self.rescore_oversample.to_string(),
-            src("RAG_RESCORE_OVERSAMPLE"),
-        ));
-
-        lines.push(String::new());
-        lines.push("[Paths]".to_string());
-        lines.push(fmt_line("db_path", &self.db_path, src("RAG_DB_PATH")));
-        lines.push(fmt_line("tokenizer_path", &self.tokenizer_path, "-"));
-        lines.push(fmt_line(
-            "vec0_extension_path",
-            &self.vec0_extension_path,
-            "-",
-        ));
-
-        lines.join("\n")
+        let mut out = String::from("Resolved configuration:");
+        for (header, rows) in &sections {
+            out.push_str("\n\n");
+            out.push_str(header);
+            for (key, value, source) in rows {
+                let _ = write!(out, "\n  {key:<key_w$} = {value:<val_w$} [{source}]");
+            }
+        }
+        out
     }
 
     fn validate(&self) -> Result<()> {
@@ -409,8 +489,35 @@ impl Config {
 
 // ===== env helpers =====
 
+/// String env var. An empty value is treated as unset (mirrors the
+/// `${VAR:-default}` semantics of the shipped `env` file), so
+/// `RAG_EMBED_URL=` falls back to the compiled default instead of
+/// silently producing an empty endpoint.
 fn env_string(var: &str, default: &str) -> String {
-    env::var(var).unwrap_or_else(|_| default.to_string())
+    env_string_of(env::var(var).ok().as_deref(), default)
+}
+
+/// Pure core of [`env_string`] — split out so the empty-value rule is
+/// unit-testable without mutating process-wide environment state.
+fn env_string_of(raw: Option<&str>, default: &str) -> String {
+    match raw {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => default.to_string(),
+    }
+}
+
+/// Source annotation for an [`env_string`] field.
+fn env_string_src(var: &str) -> &'static str {
+    env_string_src_of(env::var(var).ok().as_deref())
+}
+
+/// Pure core of [`env_string_src`].
+fn env_string_src_of(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("") => "default (env empty)",
+        Some(_) => "env",
+        None => "default",
+    }
 }
 
 fn env_nonempty(var: &str) -> Option<String> {
@@ -422,6 +529,25 @@ fn env_path(var: &str) -> Option<PathBuf> {
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+/// Source annotation for an [`env_parse`] field: `env` only when the
+/// variable was present *and* parsed; `default (env invalid)` when a
+/// present value was rejected and the default is what actually took
+/// effect. Claiming `env` for a rejected value would be a lie in the
+/// diagnostics dump.
+fn env_parsed_src<T: std::str::FromStr>(var: &str) -> &'static str {
+    env_parsed_src_of::<T>(env::var(var).ok().as_deref())
+}
+
+/// Pure core of [`env_parsed_src`] — split out so the invalid-value rule
+/// is unit-testable without mutating process-wide environment state.
+fn env_parsed_src_of<T: std::str::FromStr>(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some(v) if v.parse::<T>().is_ok() => "env",
+        Some(_) => "default (env invalid)",
+        None => "default",
+    }
 }
 
 /// Parse an env var, falling back to `default` if missing *or* invalid.
@@ -455,22 +581,28 @@ where
 ///   2. `<dir of current_exe>/resources` — installed binary.
 ///   3. `<crate root>/resources` — `cargo run` from a checkout.
 fn resources_dir() -> Option<PathBuf> {
+    resources_dir_with_source().0
+}
+
+/// [`resources_dir`] plus the step of the resolution chain that matched,
+/// for the provenance column of `describe()`.
+fn resources_dir_with_source() -> (Option<PathBuf>, &'static str) {
     if let Some(dir) = env_path("RAG_RESOURCES_DIR") {
-        return Some(dir);
+        return (Some(dir), "env RAG_RESOURCES_DIR");
     }
     if let Ok(exe) = env::current_exe()
         && let Some(parent) = exe.parent()
     {
         let candidate = parent.join("resources");
         if candidate.is_dir() {
-            return Some(candidate);
+            return (Some(candidate), "exe-dir/resources");
         }
     }
     let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
     if candidate.is_dir() {
-        return Some(candidate);
+        return (Some(candidate), "crate-root/resources");
     }
-    None
+    (None, "none (not found)")
 }
 
 /// Resolve the tokenizer path. Priority:
@@ -478,21 +610,24 @@ fn resources_dir() -> Option<PathBuf> {
 /// 2. `<resources>/tokenizer.json` — new canonical location.
 /// 3. `./tokenizer.json` — pre-move checkout.
 /// 4. `<config_dir>/rag-server/tokenizer.json` — legacy installed layout.
-fn resolve_tokenizer_path(base_dir: &Path) -> PathBuf {
+fn resolve_tokenizer_path_with_source(base_dir: &Path) -> (PathBuf, &'static str) {
     if let Some(p) = env_path("RAG_TOKENIZER_PATH") {
-        return p;
+        return (p, "env RAG_TOKENIZER_PATH");
     }
     if let Some(dir) = resources_dir() {
         let p = dir.join(DEFAULT_TOKENIZER_FILENAME);
         if p.is_file() {
-            return p;
+            return (p, "resources dir");
         }
     }
     let cwd = PathBuf::from(DEFAULT_TOKENIZER_FILENAME);
     if cwd.is_file() {
-        return cwd;
+        return (cwd, "cwd");
     }
-    base_dir.join(DEFAULT_TOKENIZER_FILENAME)
+    (
+        base_dir.join(DEFAULT_TOKENIZER_FILENAME),
+        "config dir (fallback)",
+    )
 }
 
 /// Resolve the vec0 extension path.
@@ -506,22 +641,33 @@ fn resolve_tokenizer_path(base_dir: &Path) -> PathBuf {
 /// 4. `./extensions/vec0.{so,dylib,dll}` — legacy CWD-relative checkout.
 /// 5. `"vec0"` — let the system dynamic loader find a system-installed copy.
 pub fn resolve_vec0_extension_path() -> String {
+    resolve_vec0_extension_path_with_source().0
+}
+
+/// [`resolve_vec0_extension_path`] plus the step of the resolution chain
+/// that matched, for the provenance column of `describe()`.
+fn resolve_vec0_extension_path_with_source() -> (String, &'static str) {
     for var in ["RAG_VEC0_EXTENSION_PATH", "SQLITE_VEC_PATH"] {
         if let Ok(path) = env::var(var)
             && !path.is_empty()
         {
-            return path;
+            let source = if var == "RAG_VEC0_EXTENSION_PATH" {
+                "env RAG_VEC0_EXTENSION_PATH"
+            } else {
+                "env SQLITE_VEC_PATH (legacy alias)"
+            };
+            return (path, source);
         }
     }
     if let Some(dir) = resources_dir()
         && let Some(path) = find_vec0_in(&dir.join(VEC0_EXTENSION_SUBDIR))
     {
-        return path;
+        return (path, "resources dir");
     }
     if let Some(path) = find_vec0_in(Path::new(VEC0_EXTENSION_SUBDIR)) {
-        return path;
+        return (path, "./extensions");
     }
-    VEC0_SYSTEM_LOADER.to_string()
+    (VEC0_SYSTEM_LOADER.to_string(), "system loader")
 }
 
 fn find_vec0_in(dir: &Path) -> Option<String> {
@@ -559,6 +705,10 @@ impl Config {
             db_path: ":memory:".to_string(),
             tokenizer_path: "/nonexistent".to_string(),
             vec0_extension_path: "vec0".to_string(),
+            resources_dir: "/nonexistent/resources".to_string(),
+            resources_dir_source: "test",
+            tokenizer_path_source: "test",
+            vec0_extension_path_source: "test",
             embed_url: "http://127.0.0.1:1/v1/embeddings".to_string(),
             rerank_url: "http://127.0.0.1:1/rerank".to_string(),
             expand_url: "http://127.0.0.1:1/not-here".to_string(),
@@ -599,6 +749,76 @@ mod tests {
             .find(|l| l.contains("min_candidates"))
             .expect("min_candidates line");
         assert!(line.contains("= 7"), "unexpected line: {line}");
+    }
+
+    #[test]
+    fn describe_columns_align_even_with_arg_long_value() {
+        let mut cfg = Config::test_default();
+        cfg.db_path = "/home/someone/.config/rag-server/backups/2027-01-01-pre-upgrade/vectors.db"
+            .to_string();
+        let out = cfg.describe();
+        // Every `key = value [source]` line puts its `[source]` marker in
+        // the same column; a long path widens the table rather than
+        // shifting its own marker right.
+        let columns: Vec<usize> = out
+            .lines()
+            .filter(|l| l.starts_with("  ") && l.contains(" = "))
+            .map(|l| l.rfind(" [").expect("source marker"))
+            .collect();
+        assert!(columns.len() > 20, "expected the full table: {out}");
+        assert!(
+            columns.iter().all(|c| *c == columns[0]),
+            "misaligned source markers: {columns:?}\n{out}"
+        );
+    }
+
+    #[test]
+    fn describe_shows_path_resolution_provenance() {
+        let mut cfg = Config::test_default();
+        cfg.resources_dir = "/home/someone/.config/rag-server/resources".to_string();
+        cfg.resources_dir_source = "env RAG_RESOURCES_DIR";
+        cfg.tokenizer_path_source = "resources dir";
+        cfg.vec0_extension_path_source = "system loader";
+        let out = cfg.describe();
+        assert!(out.contains("[env RAG_RESOURCES_DIR]"), "{out}");
+        assert!(out.contains("[resources dir]"), "{out}");
+        assert!(out.contains("[system loader]"), "{out}");
+        // The old meaningless marker is gone from the path rows.
+        assert!(
+            !out.lines()
+                .filter(|l| l.contains("_path"))
+                .any(|l| l.trim_end().ends_with("[-]")),
+            "path rows still carry an uninformative marker:\n{out}"
+        );
+    }
+
+    #[test]
+    fn env_string_treats_empty_value_as_unset() {
+        use super::{env_string_of, env_string_src_of};
+        // Matches the `${VAR:-default}` semantics of the shipped env file:
+        // an empty export must not become an empty endpoint.
+        assert_eq!(env_string_of(Some(""), "fallback"), "fallback");
+        assert_eq!(env_string_of(None, "fallback"), "fallback");
+        assert_eq!(env_string_of(Some("http://x"), "fallback"), "http://x");
+        assert_eq!(env_string_src_of(Some("")), "default (env empty)");
+        assert_eq!(env_string_src_of(None), "default");
+        assert_eq!(env_string_src_of(Some("v")), "env");
+    }
+
+    #[test]
+    fn env_source_annotation_never_claims_env_for_a_rejected_value() {
+        use super::env_parsed_src_of;
+        assert_eq!(
+            env_parsed_src_of::<usize>(Some("abc")),
+            "default (env invalid)"
+        );
+        assert_eq!(
+            env_parsed_src_of::<usize>(Some("")),
+            "default (env invalid)"
+        );
+        assert_eq!(env_parsed_src_of::<usize>(Some("512")), "env");
+        assert_eq!(env_parsed_src_of::<usize>(None), "default");
+        assert_eq!(env_parsed_src_of::<f64>(Some("0.3")), "env");
     }
 
     #[test]

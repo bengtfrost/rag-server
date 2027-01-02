@@ -1,4 +1,4 @@
-# 🚀 Sovereign RAG MCP Server (Rust) — v3.2.1
+# 🚀 Sovereign RAG MCP Server (Rust) — v3.2.2
 
 [![CI/CD Pipeline](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/bengtfrost/rag-server/actions/workflows/ci-cd.yml)
 [![Container](https://img.shields.io/badge/ghcr.io-rag--server-blue?logo=docker)](https://github.com/bengtfrost/rag-server/pkgs/container/rag-server)
@@ -35,7 +35,7 @@ Started as a subprocess by Goose (or any MCP client). stdin and stdout carry **J
 
 Both client styles are supported on the same transport:
 
-- **Stateless MCP 2026-07-28** — `tools/list`, `tools/call`, `server/discover` and `ping` are answered immediately on the first request; no `initialize` handshake is required. `server/discover` returns `protocolVersion: "2026-07-28"`, `capabilities: { "tools": {} }` and `serverInfo`. Optional `params._meta` objects (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`, `io.modelcontextprotocol/clientInfo`, custom trace keys) are accepted and traced on stderr.
+- **Stateless MCP 2026-07-28** — `tools/list`, `tools/call`, `server/discover` and `ping` are answered immediately on the first request; no `initialize` handshake is required. `server/discover` returns a `DiscoverResult`: `resultType: "complete"`, `supportedVersions: ["2026-07-28"]`, `capabilities: { "tools": {} }`, an `instructions` string, `ttlMs: 0`, `cacheScope: "public"`, and server identity in `_meta["io.modelcontextprotocol/serverInfo"]`. (Answering it with the `initialize` shape — `protocolVersion` + top-level `serverInfo` — makes typed clients such as Goose's rmcp-based handshake deserialise it as an `initialize` result and reject the extension.) Optional `params._meta` objects (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`, `io.modelcontextprotocol/clientInfo`, custom trace keys) are accepted and traced on stderr.
 - **Legacy stateful clients** — `initialize` is still answered with `protocolVersion` negotiation (`2026-07-28` by default, or the echoed legacy revision such as `2025-06-18` / `2025-03-26` / `2024-11-05` when explicitly requested), `capabilities: { "tools": {} }` and `serverInfo`. `notifications/*` (including `notifications/initialized`) are accepted as silent no-ops with no stdout output.
 
 Quick stdio probes (one JSON object per line; responses on stdout, logs on stderr):
@@ -264,6 +264,10 @@ $EDITOR ~/.config/rag-server/env
 
 ### Environment Variables Reference
 
+> **Note:** an empty value (`RAG_EMBED_URL=`) is treated as unset for every
+> variable, so it falls back to the default instead of becoming an empty
+> endpoint or model name.
+>
 > **Note:** the table shows **compiled-in defaults** (`config.rs`). The tracked
 > `env.example` ships with a **small-iGPU preset** that overrides several of
 > these for lower latency on 15–28 W hardware: `RAG_CHUNK_SIZE=512`,
@@ -316,6 +320,23 @@ INFO resolved resource paths tokenizer_path=… vec0_extension_path=…
 ```
 
 Since v2.4.5 the server **warns** at startup if the tokenizer is missing (query/delete/list don't need it); ingest commands fail with an actionable error at point of use.
+
+### Reading the `config` dump
+
+`rag-server-mcp config` (and the `config_dump` MCP tool) prints every `Config` field with a `[source]` marker naming the step that actually produced the value:
+
+| Marker | Meaning |
+| ------ | ------- |
+| `[env]` | The environment variable was set and its value is in use. |
+| `[default]` | The variable is unset; the compiled default applies. |
+| `[default (env invalid)]` | The variable is set but did not parse, so the default is what runs (a `WARN` is logged too). |
+| `[default (env empty)]` | The variable is set but empty — treated as unset, mirroring `${VAR:-default}` in the shipped `env` file. |
+| `[env RAG_DB_PATH]`, `[env RAG_TOKENIZER_PATH]`, `[env RAG_VEC0_EXTENSION_PATH]`, `[env SQLITE_VEC_PATH (legacy alias)]` | Explicit path overrides. |
+| `[resources dir]`, `[cwd]`, `[config dir (fallback)]`, `[./extensions]`, `[system loader]` | Which step of the path-resolution chain matched. |
+| `[env RAG_RESOURCES_DIR]`, `[exe-dir/resources]`, `[crate-root/resources]`, `[none (not found)]` | How the `resources/` directory itself was located (shown on the `resources_dir` row). |
+| `[-]` | Not applicable (unset auth token). |
+
+Auth tokens are printed as `<set>` / `<unset>`, never in clear. Both columns are sized from the widest key and value present, so a long path widens the table instead of knocking its own `[source]` marker out of alignment.
 
 ---
 
@@ -688,7 +709,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 | -------------- | ---------------------------------------------------- |
 | `latest`       | Most recent build from `master`.                     |
 | `sha-<commit>` | Exact commit hash for pinpoint rollbacks.            |
-| `vX.Y.Z`       | Semantic version (e.g. `v3.2.1`).                    |
+| `vX.Y.Z`       | Semantic version (e.g. `v3.2.2`).                    |
 
 ### How to use the container
 
@@ -697,7 +718,7 @@ The project is continuously built, tested, and published via GitHub Actions.
 docker pull ghcr.io/bengtfrost/rag-server:latest
 
 # Pull a specific version
-docker pull ghcr.io/bengtfrost/rag-server:v3.2.1
+docker pull ghcr.io/bengtfrost/rag-server:v3.2.2
 
 # Run the binary
 docker run --rm ghcr.io/bengtfrost/rag-server:latest --help
@@ -709,6 +730,71 @@ docker run --rm -i ghcr.io/bengtfrost/rag-server:latest
 ---
 
 ## 📝 Changelog
+
+### v3.2.2 — 2027-01-02
+
+Bug-fix release — **the `server/discover` result now matches the MCP
+2026-07-28 `DiscoverResult` schema**, which unblocks stateless clients
+such as Goose 1.64.0. **No breaking changes** — CLI flags, MCP tool
+schemas, and database layouts are unchanged, and the legacy `initialize`
+handshake is untouched. **104 tests pass** (100 unit + 4 stdio
+integration, up from 100), and `cargo fmt --all --check` and
+`cargo clippy --all-targets --locked -- -W clippy::pedantic -D warnings`
+are clean.
+
+#### Protocol
+
+- **`server/discover` answers with the documented shape.** It now returns
+  `resultType: "complete"`, `supportedVersions: ["2026-07-28"]`,
+  `capabilities`, `instructions`, `ttlMs: 0`, `cacheScope: "public"` and
+  `_meta["io.modelcontextprotocol/serverInfo"]`, instead of the
+  `initialize`-style `{ protocolVersion, capabilities, serverInfo }`.
+  With the old payload, rmcp-based clients deserialised the reply as an
+  `InitializeResult` and quoted it back as a handshake failure
+  (`expect initialized result, but received: Some(InitializeResult { … })`),
+  which is what Goose 1.64.0 did on every session start — the `rag`
+  extension was skipped with `Failed to start extension 'rag' …
+  continuing without it`. Verified against a captured Goose session:
+  `server/discover` → `tools/list` now yields the 13 tools.
+- The legacy `initialize` path keeps its version negotiation: `2025-06-18`,
+  `2025-03-26` and `2024-11-05` are still echoed back when a client asks
+  for them.
+
+#### Diagnostics — `rag-server-mcp config`
+
+- **Source annotations no longer over-claim.** `[env]` is printed only
+  when the variable was present *and* actually used; a value that failed
+  to parse shows `[default (env invalid)]` and an empty value shows
+  `[default (env empty)]`. Previously both were reported as `[env]`
+  next to the default that really took effect.
+- **Path provenance replaces the meaningless `[-]` marker.** Each path
+  row now names the resolution step that matched — `[env RAG_TOKENIZER_PATH]`,
+  `[env RAG_VEC0_EXTENSION_PATH]`, `[env SQLITE_VEC_PATH (legacy alias)]`,
+  `[resources dir]`, `[cwd]`, `[config dir (fallback)]`, `[./extensions]`,
+  `[system loader]` — and a new `resources_dir` row records where the
+  bundled resources were found (`[env RAG_RESOURCES_DIR]`,
+  `[exe-dir/resources]`, `[crate-root/resources]`, `[none (not found)]`).
+- **Column alignment is computed, not hard-coded.** Widths come from the
+  widest key and value actually printed, so a long `RAG_DB_PATH` widens
+  the table instead of pushing its own `[source]` marker out of column.
+- **Empty env values fall back to the default.** `RAG_EMBED_URL=` and
+  friends are treated as unset (matching `${VAR:-default}` in `env`),
+  instead of silently producing an empty endpoint or model name.
+
+#### Internal
+
+- New unit tests: empty-means-unset and invalid-value source rules
+  (exercised through pure helpers, no process-env mutation), table column
+  alignment with a long value, and path-provenance rows.
+- The `server/discover` assertions in `src/main.rs` and
+  `tests/stdio_protocol.rs` now pin the `DiscoverResult` shape, including
+  the absence of a top-level `protocolVersion` / `serverInfo`.
+
+#### Container
+
+```bash
+docker pull ghcr.io/bengtfrost/rag-server:v3.2.2
+```
 
 ### v3.2.1 — 2027-01-01
 

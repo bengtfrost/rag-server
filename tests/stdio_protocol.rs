@@ -181,17 +181,22 @@ fn stateless_probe_works_without_initialize() {
         "tools/list missing `query`: {list}"
     );
 
-    // server/discover (MCP 2026-07-28).
+    // server/discover (MCP 2026-07-28): a DiscoverResult — `resultType`
+    // plus a `supportedVersions` list, with server identity in `_meta`.
+    // Answering with the initialize shape breaks typed clients.
     server.send(&request(2, "server/discover"));
     let discover = server.recv();
     assert_eq!(discover["id"], 2);
-    assert_eq!(discover["result"]["protocolVersion"], "2026-07-28");
-    assert_eq!(discover["result"]["capabilities"], json!({ "tools": {} }));
-    assert_eq!(discover["result"]["serverInfo"]["name"], "rag-server-mcp");
+    assert_eq!(discover["result"]["resultType"], "complete");
     assert_eq!(
-        discover["result"]["serverInfo"]["version"],
-        env!("CARGO_PKG_VERSION")
+        discover["result"]["supportedVersions"],
+        json!(["2026-07-28"])
     );
+    assert_eq!(discover["result"]["capabilities"], json!({ "tools": {} }));
+    assert!(discover["result"].get("protocolVersion").is_none());
+    let server_info = &discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"];
+    assert_eq!(server_info["name"], "rag-server-mcp");
+    assert_eq!(server_info["version"], env!("CARGO_PKG_VERSION"));
 
     // ping.
     server.send(&request(3, "ping"));

@@ -183,6 +183,14 @@ const LEGACY_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11
 /// `serverInfo.name` advertised in `initialize` and `server/discover`.
 const SERVER_INFO_NAME: &str = "rag-server-mcp";
 
+/// `resultType` value for a successfully completed MCP 2026-07-28 result.
+const RESULT_TYPE_COMPLETE: &str = "complete";
+
+/// Natural-language guidance returned by `server/discover`.
+const DISCOVER_INSTRUCTIONS: &str = "Local RAG server over stdio. Call list_collections to see \
+     available collections, then query with a collection name for hybrid vector + BM25 retrieval \
+     and cross-encoder reranking. Ingest files with ingest_file or ingest_directory.";
+
 /// Pick the protocol revision to answer with. Legacy revisions are echoed
 /// only when the client explicitly names one; anything else (including no
 /// version at all, as in stateless 2026-07-28 dispatch) gets the current
@@ -217,11 +225,23 @@ fn initialize_result(req: &Value) -> Value {
 
 /// `server/discover` result (MCP 2026-07-28): the stateless equivalent of
 /// an `initialize` response — no session state implied.
+///
+/// The wire shape is `DiscoverResult`, which extends `CacheableResult`:
+/// `resultType` plus `supportedVersions` (a list, not a single
+/// `protocolVersion` — clients pick from it for subsequent requests),
+/// `capabilities`, `instructions`, `ttlMs` and `cacheScope`. Server
+/// identity travels in `_meta` under `io.modelcontextprotocol/serverInfo`.
+/// Answering with the `InitializeResult` shape instead makes typed clients
+/// deserialise it as an `initialize` response and reject the handshake.
 fn discover_result() -> Value {
     json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "resultType": RESULT_TYPE_COMPLETE,
+        "supportedVersions": [MCP_PROTOCOL_VERSION],
         "capabilities": server_capabilities(),
-        "serverInfo": server_info()
+        "instructions": DISCOVER_INSTRUCTIONS,
+        "ttlMs": 0,
+        "cacheScope": "public",
+        "_meta": { "io.modelcontextprotocol/serverInfo": server_info() }
     })
 }
 
@@ -877,15 +897,23 @@ mod tests {
             "method": "server/discover"
         }));
         assert_eq!(v["id"], 3);
-        assert_eq!(v["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
-        assert_eq!(v["result"]["protocolVersion"], "2026-07-28");
-        assert_eq!(v["result"]["capabilities"], json!({ "tools": {} }));
-        assert_eq!(v["result"]["serverInfo"]["name"], SERVER_INFO_NAME);
-        assert_eq!(v["result"]["serverInfo"]["name"], "rag-server-mcp");
+        // MCP 2026-07-28 `DiscoverResult`: `resultType` plus a
+        // `supportedVersions` list. The initialize-shaped payload
+        // (`protocolVersion` + `serverInfo` in the body) is rejected by
+        // typed clients such as Goose's rmcp-based handshake.
+        assert_eq!(v["result"]["resultType"], "complete");
         assert_eq!(
-            v["result"]["serverInfo"]["version"],
-            env!("CARGO_PKG_VERSION")
+            v["result"]["supportedVersions"],
+            json!([MCP_PROTOCOL_VERSION])
         );
+        assert_eq!(v["result"]["supportedVersions"], json!(vec!["2026-07-28"]));
+        assert_eq!(v["result"]["capabilities"], json!({ "tools": {} }));
+        assert!(v["result"].get("protocolVersion").is_none());
+        assert!(v["result"].get("serverInfo").is_none());
+        let info = &v["result"]["_meta"]["io.modelcontextprotocol/serverInfo"];
+        assert_eq!(info["name"], SERVER_INFO_NAME);
+        assert_eq!(info["name"], "rag-server-mcp");
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
